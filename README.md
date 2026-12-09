@@ -1,15 +1,17 @@
 # nebron-bot-sdk
 
-Official TypeScript SDK for building Discord-style bots and interactive apps on the Nebron Bot Platform.
+Official TypeScript SDK for building bots, interactive apps, and real-time voice/media agents on the Nebron platform.
 
 ## Features
 
-- WebSocket Gateway client with automatic Opcode 1 / Opcode 11 heartbeat loop and sharding (`shard`, `totalShards`)
-- Typed REST client (`Authorization: Bot <token>`) with rate-limit header inspection
-- Fluent builders: `EmbedBuilder`, `ActionRowBuilder`, `ButtonBuilder`, `SelectMenuBuilder`, `ModalBuilder`, `TextInputBuilder`
-- Ephemeral responses (`ephemeral: true`) and interactive Modal dialogs (`interaction.showModal(...)`)
-- Component collectors: `msg.awaitMessageComponent({ filter, time })` and `msg.createMessageComponentCollector()`
-- Full compliance with Nebron E2E encryption rules (encrypted messages never expose ciphertext to bots)
+- **`Agent` (`NebronApp`) Client**: WebSocket Gateway client with automatic Opcode 1 / Opcode 11 heartbeat loop, sharding (`shard`, `totalShards`), and automatic reconnect.
+- **Permission & Event `Scopes`**: Granular subscription scopes (`Spaces`, `Members`, `Messages`, `MessageContent`, `DirectMessages`, `Reactions`, `Actions`, `VoiceConnect`).
+- **Nebron-Native Event Hooks**: `onReady`, `onMessage`, `onAction` (including named Context Menu & Trigger filtering), `onMemberJoin`, `onMemberLeave`.
+- **Fluent UI Builders**: `CardBuilder`, `PanelBuilder`, `ClickableBuilder`, `DropdownBuilder`, `FormBuilder`, and `InputBuilder` serializing cleanly to `cards`, `panels`, and `forms`.
+- **Presence & Status**: Broadcast bot status (`online`, `idle`, `dnd`) and custom activity text via Gateway Opcode 3 (`agent.setPresence(...)`).
+- **Reactions & Threads**: React directly to messages (`msg.react(...)`) and spawn Space threads (`msg.startThread(...)`).
+- **Voice Audio Streaming**: Join Space voice channels (`agent.voice.join(channelId)`) backed by LiveKit tokens for 48kHz stereo PCM audio streaming.
+- **Strict E2E Compliance**: Encrypted Space channels and DMs never expose ciphertext or plaintext to bots.
 
 ## Installation
 
@@ -20,167 +22,267 @@ npm install nebron-bot-sdk
 ## Quickstart
 
 ```ts
-import { Client, Intents } from 'nebron-bot-sdk';
+import {
+  Agent,
+  CardBuilder,
+  ClickableBuilder,
+  PanelBuilder,
+  Scopes,
+} from 'nebron-bot-sdk';
 
-const client = new Client({
-  intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+const agent = new Agent({
+  scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.Actions],
   baseUrl: 'http://localhost:4009',
 });
 
-client.on('ready', (ready) => {
-  console.log(`Logged in as ${ready.bot.name} (${ready.bot.id})`);
+agent.onReady((ready) => {
+  console.log(`Connected as ${ready.bot.name} (${ready.bot.id})`);
+  agent.setPresence({
+    status: 'online',
+    activity: 'Watching the feed',
+  });
 });
 
-client.on('messageCreate', async (msg) => {
-  if (msg.encrypted || msg.authorId === client.user?.id) return;
+agent.onMessage(async (msg) => {
+  if (msg.encrypted || msg.authorId === agent.user?.id) return;
+
   if (msg.content === '!ping') {
-    await msg.reply('Pong!');
+    const card = new CardBuilder()
+      .setTitle('Pong!')
+      .setDescription('Nebron Agent is online and responsive.')
+      .setColor('#00ff00');
+
+    const button = new ClickableBuilder()
+      .setId('btn_ack')
+      .setLabel('Click Me')
+      .setStyle('Primary');
+
+    const panel = new PanelBuilder().addClickable(button);
+
+    await msg.reply({
+      cards: [card],
+      panels: [panel],
+    });
   }
 });
 
-await client.login(process.env.BOT_TOKEN!);
+agent.onAction('btn_ack', async (action) => {
+  await action.reply({
+    content: 'Acknowledged!',
+    ephemeral: true,
+  });
+});
+
+await agent.login(process.env.BOT_TOKEN!);
 ```
 
-## Intents & E2E Privacy Notice
+## Scopes & E2E Privacy Notice
 
-Enable the bitflags needed by your bot inside your Bot Dashboard application flags:
+Enable the required scopes on your application inside the Developer Portal (`bot-dashboard`):
 
-- `Intents.Guilds` — Space install metadata (`READY`)
-- `Intents.GuildMembers` — `GUILD_MEMBER_ADD` and `GUILD_MEMBER_REMOVE`
-- `Intents.GuildMessages` — Channel `MESSAGE_CREATE`, `MESSAGE_UPDATE`, `MESSAGE_DELETE`
-- `Intents.MessageContent` — Unlocks plaintext `msg.content` on non-encrypted channels
-- `Intents.DirectMessages` — DM events for opted-in users with E2E disabled
-- `Intents.Interactions` — Slash commands, button clicks, select menus, and modal submits
+- `Scopes.Spaces` — Space install metadata (`READY`)
+- `Scopes.Members` — `onMemberJoin` and `onMemberLeave` events
+- `Scopes.Messages` — Channel `onMessage`, `onMessageUpdate`, `onMessageDelete`
+- `Scopes.MessageContent` — Unlocks plaintext `msg.content` on non-encrypted channels
+- `Scopes.DirectMessages` — DM events for opted-in users with E2E disabled
+- `Scopes.Reactions` — Reaction updates in unencrypted Space channels
+- `Scopes.Actions` — Custom Triggers, Context Menus, Clickables, Dropdowns, and Form Submissions
+- `Scopes.VoiceConnect` (`'voice.connect'`) — Voice channel join & LiveKit 48kHz PCM audio streaming
 
-> Important: E2E encrypted channels and DMs never expose ciphertext or plaintext to bots (`msg.encrypted === true`, `msg.content === null`). Bots can only send messages into unencrypted channels where they are explicitly installed with `SEND_MESSAGES`.
+> Important: E2E encrypted channels and DMs never expose ciphertext or plaintext to bots (`msg.encrypted === true`, `msg.metadataOnly === true`, `msg.content === '[Encrypted]'`). Bots cannot send plaintext messages or trigger interactions in encrypted channels (`403 channel_encrypted`).
 
 ## Builders Guide
 
-### EmbedBuilder
+### `CardBuilder`
 
 ```ts
-import { EmbedBuilder } from 'nebron-bot-sdk';
+import { CardBuilder } from 'nebron-bot-sdk';
 
-const embed = new EmbedBuilder()
-  .setTitle('Server Status')
-  .setDescription('All Nebron microservices are operational.')
+const card = new CardBuilder()
+  .setTitle('System Health')
+  .setDescription('All microservices report nominal latency.')
   .setColor('#10b981')
   .addFields(
     { name: 'Gateway', value: 'Online', inline: true },
-    { name: 'Latency', value: '14ms', inline: true }
+    { name: 'Rest API', value: '14ms', inline: true }
   )
-  .setFooter('Nebron Bot Platform')
+  .setImage('https://nebron.app/status.png')
+  .setFooter('Nebron Agent Platform')
   .setTimestamp();
 ```
 
-### ActionRowBuilder, ButtonBuilder & SelectMenuBuilder
+### `PanelBuilder`, `ClickableBuilder` & `DropdownBuilder`
 
 ```ts
-import { ActionRowBuilder, ButtonBuilder, SelectMenuBuilder } from 'nebron-bot-sdk';
+import { ClickableBuilder, DropdownBuilder, PanelBuilder } from 'nebron-bot-sdk';
 
-const buttonRow = new ActionRowBuilder().addComponents(
-  new ButtonBuilder().setCustomId('confirm_action').setLabel('Confirm').setStyle('Primary'),
-  new ButtonBuilder().setCustomId('cancel_action').setLabel('Cancel').setStyle('Danger'),
-  new ButtonBuilder().setLabel('Docs').setStyle('Link').setURL('https://nebron.app/docs')
+const actionsPanel = new PanelBuilder().addClickable(
+  new ClickableBuilder().setId('confirm_action').setLabel('Confirm').setStyle('Primary'),
+  new ClickableBuilder().setId('cancel_action').setLabel('Cancel').setStyle('Danger'),
+  new ClickableBuilder().setLabel('Docs').setStyle('Link').setURL('https://nebron.app/docs')
 );
 
-const menuRow = new ActionRowBuilder().addComponents(
-  new SelectMenuBuilder()
-    .setCustomId('select_region')
+const menuPanel = new PanelBuilder().addDropdown(
+  new DropdownBuilder()
+    .setId('select_region')
     .setPlaceholder('Choose a region')
     .addOptions(
-      { label: 'US East', value: 'us-east', description: 'Low latency North America' },
-      { label: 'EU West', value: 'eu-west', description: 'Frankfurt & Amsterdam' }
+      { label: 'US East', value: 'us-east', description: 'North America cluster' },
+      { label: 'EU West', value: 'eu-west', description: 'Europe cluster' }
     )
 );
 ```
 
-### ModalBuilder & TextInputBuilder
+### `FormBuilder` & `InputBuilder`
 
 ```ts
-import { ModalBuilder, TextInputBuilder } from 'nebron-bot-sdk';
+import { FormBuilder, InputBuilder } from 'nebron-bot-sdk';
 
-const modal = new ModalBuilder()
-  .setCustomId('feedback_modal')
+const form = new FormBuilder()
+  .setId('feedback_form')
   .setTitle('Submit Feedback')
-  .addTextInput({
-    customId: 'topic',
+  .addInput({
+    id: 'topic',
     label: 'Topic',
     style: 'Short',
     required: true,
-    placeholder: 'Feature request or bug report',
+    placeholder: 'Feature request or issue',
   })
-  .addTextInput(
-    new TextInputBuilder()
-      .setCustomId('details')
+  .addInput(
+    new InputBuilder()
+      .setId('details')
       .setLabel('Details')
       .setStyle('Paragraph')
       .setRequired(true)
   );
 ```
 
-## Examples
+## Advanced Feature Examples
 
-### Button Confirmation Collector (`awaitMessageComponent`)
+### Presence & Custom Activity (`setPresence`)
 
 ```ts
-import { ActionRowBuilder, ButtonBuilder, EmbedBuilder } from 'nebron-bot-sdk';
+agent.setPresence({
+  status: 'online', // 'online' | 'idle' | 'dnd'
+  activity: 'Watching the feed',
+});
+```
 
-client.on('messageCreate', async (msg) => {
-  if (msg.content !== '!deploy') return;
+Bots connected to a Space appear in the **Bots** section of the Space member list alongside their live status dot and custom activity string.
 
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('approve_deploy').setLabel('Deploy').setStyle('Primary'),
-    new ButtonBuilder().setCustomId('abort_deploy').setLabel('Abort').setStyle('Secondary')
-  );
+### Context Menus (Right-Click / Long-Press Apps Menu)
 
-  const prompt = await msg.reply({
-    embeds: [new EmbedBuilder().setTitle('Confirm Deployment').setColor('#6366f1')],
-    components: [row],
+Register a `message_context` or `user_context` trigger in the Developer Portal or via SDK, then handle `ACTION_TRIGGERED` with `agent.onAction`:
+
+```ts
+await agent.triggers.register({
+  name: 'quote_message',
+  description: 'Quote this message into a card',
+  type: 'message_context',
+});
+
+agent.onAction('quote_message', async (action) => {
+  const quoteCard = new CardBuilder()
+    .setTitle('Quoted Message')
+    .setDescription(`Target message: ${action.targetMessageId}`)
+    .setColor('#6366f1');
+
+  await action.reply({
+    cards: [quoteCard],
+    ephemeral: true,
   });
+});
+```
 
-  try {
-    const interaction = await prompt.awaitMessageComponent({
-      filter: (i) => i.userId === msg.authorId && (i.customId === 'approve_deploy' || i.customId === 'abort_deploy'),
-      time: 15000,
-    });
+### Reactions & Threads
 
-    await interaction.reply({
-      content: interaction.customId === 'approve_deploy' ? 'Deployment started.' : 'Deployment aborted.',
-      ephemeral: true,
+```ts
+agent.onMessage(async (msg) => {
+  if (msg.encrypted) return;
+
+  if (msg.content === '!discuss') {
+    await msg.react('+1');
+    const thread = await msg.startThread({
+      name: 'Topic Discussion',
+      autoArchive: 1440,
     });
-  } catch {
-    await prompt.edit({ content: 'Confirmation timed out.', components: [] });
+    console.log('Started thread:', thread);
   }
 });
 ```
 
-### Slash Commands & Modals
+### Collectors & Inline Forms (`awaitAction`, `showForm`)
 
 ```ts
-await client.commands.register({
-  name: 'ticket',
-  description: 'Open a support ticket modal',
-  options: [{ name: 'category', description: 'Support category', type: 'string', required: true }],
+agent.onMessage(async (msg) => {
+  if (msg.content !== '!deploy') return;
+
+  const panel = new PanelBuilder().addClickable(
+    new ClickableBuilder().setId('approve_deploy').setLabel('Deploy').setStyle('Primary'),
+    new ClickableBuilder().setId('abort_deploy').setLabel('Abort').setStyle('Secondary')
+  );
+
+  const prompt = await msg.reply({
+    cards: [new CardBuilder().setTitle('Confirm Deployment').setColor('#6366f1')],
+    panels: [panel],
+  });
+
+  try {
+    const click = await prompt.awaitAction({
+      filter: (a) => a.userId === msg.authorId && a.isClickable(),
+      time: 15000,
+    });
+
+    await click.reply({
+      content: click.customId === 'approve_deploy' ? 'Deployment started.' : 'Deployment aborted.',
+      ephemeral: true,
+    });
+  } catch {
+    await prompt.edit({ content: 'Confirmation timed out.', panels: [] });
+  }
 });
 
-client.on('interactionCreate', async (interaction) => {
-  if (interaction.isCommand() && interaction.commandName === 'ticket') {
-    const modal = new ModalBuilder()
-      .setCustomId('ticket_form')
-      .setTitle('New Support Ticket')
-      .addTextInput({ customId: 'summary', label: 'Summary', style: 'Short', required: true });
+agent.onAction(async (action) => {
+  if (action.isTrigger() && action.triggerName === 'ticket') {
+    const form = new FormBuilder()
+      .setId('ticket_form')
+      .setTitle('Support Request')
+      .addInput({ id: 'summary', label: 'Summary', style: 'Short', required: true });
 
-    await interaction.showModal(modal);
+    await action.showForm(form);
     return;
   }
 
-  if (interaction.isModalSubmit() && interaction.customId === 'ticket_form') {
-    const summary = interaction.getField('summary');
-    await interaction.reply({
-      content: `Ticket created for: ${summary}`,
+  if (action.isFormSubmit() && action.customId === 'ticket_form') {
+    await action.reply({
+      content: `Ticket opened: ${action.getField('summary')}`,
       ephemeral: true,
     });
   }
 });
+```
+
+### Voice Audio Streaming (48kHz PCM)
+
+Bots configured with `Scopes.VoiceConnect` (`'voice.connect'`) can join Space voice channels and receive a LiveKit access token plus a 48kHz stereo PCM stream controller:
+
+```ts
+const agent = new Agent({
+  scopes: [Scopes.Spaces, Scopes.VoiceConnect],
+  baseUrl: 'http://localhost:4009',
+});
+
+await agent.login(process.env.BOT_TOKEN!);
+
+const stream = await agent.voice.join('VOICE_CHANNEL_ID');
+console.log(`Joined LiveKit room ${stream.roomName} at ${stream.sampleRate}Hz`);
+
+stream.onAudio((pcm48kChunk) => {
+  // Handle inbound 48kHz stereo PCM audio frames
+});
+
+// Send outbound 48kHz stereo 16-bit PCM frame (3840 bytes per 20ms)
+stream.writePCM(Buffer.alloc(3840));
+
+await stream.leave();
 ```
