@@ -248,6 +248,47 @@ export class Agent extends EventEmitter {
         `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(roleId)}`
       );
     },
+    removeMemberRole: async (spaceId: string, userId: string, roleId: string) => {
+      return this.rest.request<{ member: Record<string, unknown> }>(
+        'DELETE',
+        `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(roleId)}`
+      );
+    },
+    banMember: async (spaceId: string, userId: string, reason?: string) => {
+      return this.rest.request<Record<string, unknown>>(
+        'PUT',
+        `/spaces/${encodeURIComponent(spaceId)}/bans/${encodeURIComponent(userId)}`,
+        reason ? { reason } : {}
+      );
+    },
+    unbanMember: async (spaceId: string, userId: string) => {
+      return this.rest.request<{ ok: boolean }>(
+        'DELETE',
+        `/spaces/${encodeURIComponent(spaceId)}/bans/${encodeURIComponent(userId)}`
+      );
+    },
+    kickMember: async (spaceId: string, userId: string, reason?: string) => {
+      return this.rest.request<{ ok: boolean }>(
+        'DELETE',
+        `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}`,
+        reason ? { reason } : {}
+      );
+    },
+    timeoutMember: async (
+      spaceId: string,
+      userId: string,
+      communication_disabled_until: string | null,
+      reason?: string
+    ) => {
+      return this.rest.request<{ member: Record<string, unknown> }>(
+        'PATCH',
+        `/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}`,
+        {
+          communication_disabled_until,
+          ...(reason ? { reason } : {}),
+        }
+      );
+    },
   };
 
   public readonly triggers = {

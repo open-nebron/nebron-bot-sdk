@@ -3,6 +3,7 @@ import type { CardBuilder, CardData } from '../builders/CardBuilder.js';
 import type { PanelBuilder, PanelData } from '../builders/PanelBuilder.js';
 import type { Agent } from '../client/Agent.js';
 import type { Action } from './Action.js';
+import { Member } from './Member.js';
 
 export interface MessagePayloadOptions {
   content?: string;
@@ -124,6 +125,7 @@ export class Message {
   public readonly spaceId: string | null;
   public readonly guildId: string | null;
   public readonly authorId: string | null;
+  public readonly member: Member | null;
   public readonly content: string | null;
   public readonly encrypted: boolean;
   public readonly metadataOnly: boolean;
@@ -141,6 +143,10 @@ export class Message {
     this.spaceId = raw.spaceId ?? raw.guildId ?? null;
     this.guildId = this.spaceId;
     this.authorId = raw.authorId ?? raw.senderId ?? null;
+    this.member =
+      this.spaceId && this.authorId
+        ? new Member(this.agent, { userId: this.authorId, spaceId: this.spaceId })
+        : null;
     this.content = raw.content !== undefined ? raw.content : (raw.body ?? '');
     this.encrypted = Boolean(raw.encrypted);
     this.metadataOnly = Boolean(raw.metadataOnly);

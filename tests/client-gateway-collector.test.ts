@@ -7,6 +7,7 @@ import {
   ClickableBuilder,
   FormBuilder,
   GatewayOpcode,
+  Message,
   NebronApp,
   PanelBuilder,
   Scopes,
@@ -581,5 +582,53 @@ describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
     expect(seen.voiceStateUpdate.newState.channelId).toBe('vc_1');
     expect(seen.channelCreate.name).toBe('general-2');
     expect(seen.channelDelete.channelId).toBe('ch_new');
+  });
+
+  it('supports Member moderation actions from msg.member (ban, unban, kick, timeout, addRole, removeRole)', async () => {
+    mockServer = await createMockGatewayServer();
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent],
+      baseUrl: mockServer.baseUrl,
+    });
+    await agent.login('nb_bot_secret_token');
+
+    const msg = new Message(agent, {
+      id: 'msg_mod_1',
+      channelId: 'ch_1',
+      spaceId: 'space_1',
+      authorId: 'user_99',
+      content: 'bad message',
+    });
+
+    expect(msg.member).not.toBeNull();
+    await msg.member!.ban('Spamming');
+    await msg.member!.unban();
+    await msg.member!.kick('Breaking rules');
+    await msg.member!.timeout(60 * 60 * 1000, 'Muted for 1 hour');
+    await msg.member!.timeout(null);
+    await msg.member!.addRole('role-id');
+    await msg.member!.removeRole('role-id');
+
+    const reqs = mockServer.requests;
+    expect(reqs.find((r) => r.method === 'PUT' && r.url === '/spaces/space_1/bans/user_99')?.body).toEqual({
+      reason: 'Spamming',
+    });
+    expect(reqs.find((r) => r.method === 'DELETE' && r.url === '/spaces/space_1/bans/user_99')).toBeTruthy();
+    expect(reqs.find((r) => r.method === 'DELETE' && r.url === '/spaces/space_1/members/user_99')?.body).toEqual({
+      reason: 'Breaking rules',
+    });
+    const timeouts = reqs.filter((r) => r.method === 'PATCH' && r.url === '/spaces/space_1/members/user_99');
+    expect(timeouts).toHaveLength(2);
+    expect(typeof (timeouts[0]!.body as { communication_disabled_until: unknown }).communication_disabled_until).toBe(
+      'string'
+    );
+    expect((timeouts[0]!.body as { reason?: string }).reason).toBe('Muted for 1 hour');
+    expect((timeouts[1]!.body as { communication_disabled_until: unknown }).communication_disabled_until).toBeNull();
+    expect(
+      reqs.find((r) => r.method === 'PUT' && r.url === '/spaces/space_1/members/user_99/roles/role-id')
+    ).toBeTruthy();
+    expect(
+      reqs.find((r) => r.method === 'DELETE' && r.url === '/spaces/space_1/members/user_99/roles/role-id')
+    ).toBeTruthy();
   });
 });
