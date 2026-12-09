@@ -5,10 +5,18 @@ import type { Agent } from '../client/Agent.js';
 import type { Action } from './Action.js';
 import { Member } from './Member.js';
 
+export interface MessageAttachment {
+  fileKey: string;
+  filename: string;
+  contentType?: string;
+  size?: number;
+}
+
 export interface MessagePayloadOptions {
   content?: string;
   cards?: Array<CardBuilder | CardData | Record<string, unknown>>;
   panels?: Array<PanelBuilder | PanelData | Record<string, unknown>>;
+  attachments?: MessageAttachment[];
   message_reference?: { message_id: string };
   replyToId?: string;
   /** @deprecated Use `cards` instead */
@@ -33,6 +41,7 @@ export function serializeMessageOptions(input: MessageReplyInput): {
   content: string;
   cards?: Array<Record<string, unknown>>;
   panels?: Array<Record<string, unknown>>;
+  attachments?: MessageAttachment[];
   message_reference?: { message_id: string };
 } {
   if (typeof input === 'string') {
@@ -40,12 +49,14 @@ export function serializeMessageOptions(input: MessageReplyInput): {
   }
   const cards = toPlainArray(input.cards ?? input.embeds);
   const panels = toPlainArray(input.panels ?? input.components);
+  const attachments = input.attachments;
   const ref =
     input.message_reference ?? (input.replyToId ? { message_id: input.replyToId } : undefined);
   return {
     content: input.content ?? '',
     ...(cards && cards.length > 0 ? { cards } : {}),
     ...(panels && panels.length > 0 ? { panels } : {}),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
     ...(ref ? { message_reference: ref } : {}),
   };
 }
@@ -108,6 +119,8 @@ export interface RawGatewayMessage {
   message_reference?: { message_id: string } | null;
   cards?: Array<Record<string, unknown>>;
   panels?: Array<Record<string, unknown>>;
+  attachments?: MessageAttachment[];
+  locale?: string;
   embeds?: Array<Record<string, unknown>>;
   components?: Array<Record<string, unknown>>;
 }
@@ -142,6 +155,7 @@ export class Message {
   public readonly createdAt: string;
   public readonly cards: Array<Record<string, unknown>>;
   public readonly panels: Array<Record<string, unknown>>;
+  public readonly attachments: MessageAttachment[];
 
   constructor(
     public readonly agent: Agent,
@@ -155,7 +169,11 @@ export class Message {
     this.authorId = raw.authorId ?? raw.senderId ?? null;
     this.member =
       this.spaceId && this.authorId
-        ? new Member(this.agent, { userId: this.authorId, spaceId: this.spaceId })
+        ? new Member(this.agent, {
+            userId: this.authorId,
+            spaceId: this.spaceId,
+            locale: raw.locale ?? this.agent.locale,
+          })
         : null;
     this.content = raw.content !== undefined ? raw.content : (raw.body ?? '');
     this.replyToId = raw.replyToId ?? raw.message_reference?.message_id ?? null;
@@ -173,6 +191,7 @@ export class Message {
       : Array.isArray(raw.components)
         ? raw.components
         : [];
+    this.attachments = Array.isArray(raw.attachments) ? raw.attachments : [];
   }
 
   /** @deprecated Use `message.agent` instead */

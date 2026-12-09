@@ -3,11 +3,13 @@ import type { Agent } from '../client/Agent.js';
 export interface MemberOptions {
   userId: string;
   spaceId: string;
+  locale?: string;
 }
 
 export class Member {
   public readonly userId: string;
   public readonly spaceId: string;
+  public locale: string;
 
   constructor(
     public readonly agent: Agent,
@@ -15,6 +17,7 @@ export class Member {
   ) {
     this.userId = options.userId;
     this.spaceId = options.spaceId;
+    this.locale = options.locale ?? 'en-US';
   }
 
   public async ban(reason?: string): Promise<Record<string, unknown>> {

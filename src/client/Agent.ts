@@ -20,12 +20,14 @@ export interface BotUserProfile {
   flags: number;
   isVerified: boolean;
   isBot: true;
+  locale?: string;
 }
 
 export interface ReadyEventPayload {
   v: number;
   session_id: string;
   shard: [number, number];
+  locale?: string;
   bot: BotUserProfile;
   spaces: Array<{ id: string; permissions: string; installedBy: string }>;
 }
@@ -83,6 +85,7 @@ export interface AgentMemberUpdatePayload extends AgentMemberPayload {
   roles?: string[] | null;
   nickname?: string | null;
   timeoutUntil?: string | null;
+  locale?: string;
 }
 
 export interface AgentMemberBanPayload {
@@ -151,6 +154,22 @@ export interface AgentChannelPayload {
   at?: string;
 }
 
+export interface AgentThreadPayload {
+  id: string;
+  threadId: string;
+  parentConversationId: string | null;
+  parentMessageId: string | null;
+  spaceId: string;
+  guildId: string;
+  channelId?: string | null;
+  title?: string | null;
+  archived: boolean;
+  archivedAt?: string | null;
+  locked: boolean;
+  actorId?: string | null;
+  at?: string;
+}
+
 export interface AgentEvents {
   ready: [payload: ReadyEventPayload, agent: Agent];
   onMessage: [message: Message];
@@ -177,6 +196,10 @@ export interface AgentEvents {
   channelCreate: [payload: AgentChannelPayload];
   onChannelDelete: [payload: AgentChannelPayload];
   channelDelete: [payload: AgentChannelPayload];
+  onThreadCreate: [payload: AgentThreadPayload];
+  threadCreate: [payload: AgentThreadPayload];
+  onThreadUpdate: [payload: AgentThreadPayload];
+  threadUpdate: [payload: AgentThreadPayload];
   onAction: [action: Action];
   action: [action: Action];
   // Legacy compatibility events
@@ -216,6 +239,7 @@ export class Agent extends EventEmitter {
   >();
 
   public user: BotUserProfile | null = null;
+  public locale: string = 'en-US';
   public spaces: Array<{ id: string; permissions: string; installedBy: string }> = [];
 
   public readonly voice = {
@@ -336,6 +360,40 @@ export class Agent extends EventEmitter {
     },
     triggerTyping: async (channelId: string): Promise<void> => {
       await this.rest.request('POST', `/channels/${encodeURIComponent(channelId)}/typing`);
+    },
+  };
+
+  public readonly files = {
+    createUploadSlot: async (params: {
+      filename: string;
+      contentType?: string;
+      maxBytes?: number;
+    }) => {
+      return this.rest.request<{
+        uploadUrl: string;
+        method: string;
+        postUrl?: string;
+        fields?: Record<string, string>;
+        fileKey: string;
+        filename: string;
+        publicUrl?: string | null;
+        expiresAt: string;
+        maxBytes: number;
+      }>('POST', '/upload', params);
+    },
+  };
+
+  public readonly threads = {
+    update: async (
+      threadId: string,
+      patch: { archived?: boolean; locked?: boolean }
+    ): Promise<Record<string, unknown>> => {
+      const res = await this.rest.request<{ thread: Record<string, unknown> }>(
+        'PATCH',
+        `/threads/${encodeURIComponent(threadId)}`,
+        patch
+      );
+      return res.thread;
     },
   };
 
@@ -738,6 +796,7 @@ export class Agent extends EventEmitter {
     switch (event) {
       case 'READY': {
         this.user = data?.bot ?? null;
+        this.locale = data?.locale ?? data?.bot?.locale ?? 'en-US';
         this.spaces = Array.isArray(data?.spaces) ? data.spaces : [];
         if (this.currentPresence && this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(
@@ -801,8 +860,12 @@ export class Agent extends EventEmitter {
         break;
       }
       case 'GUILD_MEMBER_UPDATE': {
-        this.emit('onMemberUpdate', data);
-        this.emit('memberUpdate', data);
+        const normalized = {
+          ...(data ?? {}),
+          locale: typeof data?.locale === 'string' && data.locale ? data.locale : 'en-US',
+        } as AgentMemberUpdatePayload;
+        this.emit('onMemberUpdate', normalized);
+        this.emit('memberUpdate', normalized);
         break;
       }
       case 'GUILD_MEMBER_BAN': {
@@ -830,6 +893,16 @@ export class Agent extends EventEmitter {
       case 'CHANNEL_DELETE': {
         this.emit('onChannelDelete', data);
         this.emit('channelDelete', data);
+        break;
+      }
+      case 'THREAD_CREATE': {
+        this.emit('onThreadCreate', data);
+        this.emit('threadCreate', data);
+        break;
+      }
+      case 'THREAD_UPDATE': {
+        this.emit('onThreadUpdate', data);
+        this.emit('threadUpdate', data);
         break;
       }
       case 'INTERACTION_CREATE':
