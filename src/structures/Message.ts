@@ -1,52 +1,60 @@
 import { EventEmitter } from 'node:events';
-import type { EmbedBuilder, EmbedData } from '../builders/EmbedBuilder.js';
-import type { ActionRowBuilder, ActionRowData } from '../builders/ActionRowBuilder.js';
-import type { Client } from '../client/Client.js';
-import type { Interaction } from './Interaction.js';
+import type { CardBuilder, CardData } from '../builders/CardBuilder.js';
+import type { PanelBuilder, PanelData } from '../builders/PanelBuilder.js';
+import type { Agent } from '../client/Agent.js';
+import type { Action } from './Action.js';
 
 export interface MessagePayloadOptions {
   content?: string;
-  embeds?: Array<EmbedBuilder | EmbedData | Record<string, unknown>>;
-  components?: Array<ActionRowBuilder | ActionRowData | Record<string, unknown>>;
+  cards?: Array<CardBuilder | CardData | Record<string, unknown>>;
+  panels?: Array<PanelBuilder | PanelData | Record<string, unknown>>;
+  /** @deprecated Use `cards` instead */
+  embeds?: Array<CardBuilder | CardData | Record<string, unknown>>;
+  /** @deprecated Use `panels` instead */
+  components?: Array<PanelBuilder | PanelData | Record<string, unknown>>;
 }
 
 export type MessageReplyInput = string | MessagePayloadOptions;
 
+function toPlainArray(
+  items?: Array<unknown>
+): Array<Record<string, unknown>> | undefined {
+  return items?.map((item) =>
+    item && typeof (item as { toJSON?: () => unknown }).toJSON === 'function'
+      ? ((item as { toJSON(): unknown }).toJSON() as Record<string, unknown>)
+      : (item as Record<string, unknown>)
+  );
+}
+
 export function serializeMessageOptions(input: MessageReplyInput): {
   content: string;
-  embeds?: Array<Record<string, unknown>>;
-  components?: Array<Record<string, unknown>>;
+  cards?: Array<Record<string, unknown>>;
+  panels?: Array<Record<string, unknown>>;
 } {
   if (typeof input === 'string') {
     return { content: input };
   }
-  const embeds = input.embeds?.map((e) =>
-    e && typeof (e as EmbedBuilder).toJSON === 'function'
-      ? ((e as EmbedBuilder).toJSON() as unknown as Record<string, unknown>)
-      : (e as Record<string, unknown>)
-  );
-  const components = input.components?.map((c) =>
-    c && typeof (c as ActionRowBuilder).toJSON === 'function'
-      ? ((c as ActionRowBuilder).toJSON() as unknown as Record<string, unknown>)
-      : (c as Record<string, unknown>)
-  );
+  const cards = toPlainArray(input.cards ?? input.embeds);
+  const panels = toPlainArray(input.panels ?? input.components);
   return {
     content: input.content ?? '',
-    ...(embeds && embeds.length > 0 ? { embeds } : {}),
-    ...(components && components.length > 0 ? { components } : {}),
+    ...(cards && cards.length > 0 ? { cards } : {}),
+    ...(panels && panels.length > 0 ? { panels } : {}),
   };
 }
 
-export interface AwaitComponentOptions {
-  filter?: (interaction: Interaction) => boolean | Promise<boolean>;
+export interface AwaitActionOptions {
+  filter?: (action: Action) => boolean | Promise<boolean>;
   time?: number;
-  componentType?: 'button' | 'select';
+  componentType?: 'clickable' | 'dropdown' | 'button' | 'select';
 }
 
-export class ComponentCollector extends EventEmitter {
+export type AwaitComponentOptions = AwaitActionOptions;
+
+export class ActionCollector extends EventEmitter {
   private readonly timer: NodeJS.Timeout | null = null;
   private ended = false;
-  public readonly collected: Interaction[] = [];
+  public readonly collected: Action[] = [];
 
   constructor(
     private readonly unsubscribe: () => void,
@@ -72,6 +80,8 @@ export class ComponentCollector extends EventEmitter {
   }
 }
 
+export const ComponentCollector = ActionCollector;
+
 export interface RawGatewayMessage {
   id?: string;
   messageId?: string;
@@ -87,8 +97,24 @@ export interface RawGatewayMessage {
   metadataOnly?: boolean;
   timestamp?: string;
   createdAt?: string;
+  cards?: Array<Record<string, unknown>>;
+  panels?: Array<Record<string, unknown>>;
   embeds?: Array<Record<string, unknown>>;
   components?: Array<Record<string, unknown>>;
+}
+
+function matchesComponentFilter(
+  action: Action,
+  componentType?: AwaitActionOptions['componentType']
+): boolean {
+  if (!action.isComponent()) return false;
+  if (componentType === 'clickable' || componentType === 'button') {
+    return action.isClickable();
+  }
+  if (componentType === 'dropdown' || componentType === 'select') {
+    return action.isDropdown();
+  }
+  return true;
 }
 
 export class Message {
@@ -102,11 +128,11 @@ export class Message {
   public readonly encrypted: boolean;
   public readonly metadataOnly: boolean;
   public readonly createdAt: string;
-  public readonly embeds: Array<Record<string, unknown>>;
-  public readonly components: Array<Record<string, unknown>>;
+  public readonly cards: Array<Record<string, unknown>>;
+  public readonly panels: Array<Record<string, unknown>>;
 
   constructor(
-    public readonly client: Client,
+    public readonly agent: Agent,
     raw: RawGatewayMessage
   ) {
     this.id = raw.id ?? raw.messageId ?? '';
@@ -119,52 +145,75 @@ export class Message {
     this.encrypted = Boolean(raw.encrypted);
     this.metadataOnly = Boolean(raw.metadataOnly);
     this.createdAt = raw.timestamp ?? raw.createdAt ?? new Date().toISOString();
-    this.embeds = Array.isArray(raw.embeds) ? raw.embeds : [];
-    this.components = Array.isArray(raw.components) ? raw.components : [];
+    this.cards = Array.isArray(raw.cards)
+      ? raw.cards
+      : Array.isArray(raw.embeds)
+        ? raw.embeds
+        : [];
+    this.panels = Array.isArray(raw.panels)
+      ? raw.panels
+      : Array.isArray(raw.components)
+        ? raw.components
+        : [];
+  }
+
+  /** @deprecated Use `message.agent` instead */
+  get client(): Agent {
+    return this.agent;
+  }
+
+  /** @deprecated Use `message.cards` instead */
+  get embeds(): Array<Record<string, unknown>> {
+    return this.cards;
+  }
+
+  /** @deprecated Use `message.panels` instead */
+  get components(): Array<Record<string, unknown>> {
+    return this.panels;
   }
 
   async reply(input: MessageReplyInput): Promise<Message> {
-    return this.client.channels.send(this.channelId, input);
+    return this.agent.channels.send(this.channelId, input);
   }
 
   async edit(input: MessageReplyInput): Promise<Message> {
     const payload = serializeMessageOptions(input);
-    const res = await this.client.rest.request<{ data: RawGatewayMessage }>(
+    const res = await this.agent.rest.request<{ data: RawGatewayMessage }>(
       'PATCH',
       `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}`,
       payload
     );
-    return new Message(this.client, { ...res.data, channelId: this.channelId });
+    return new Message(this.agent, { ...res.data, channelId: this.channelId });
   }
 
   async delete(): Promise<void> {
-    await this.client.rest.request(
+    await this.agent.rest.request(
       'DELETE',
       `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}`
     );
   }
 
   async sendTyping(): Promise<void> {
-    await this.client.rest.request(
+    await this.agent.rest.request(
       'POST',
       `/channels/${encodeURIComponent(this.channelId)}/typing`
     );
   }
 
   /**
-   * Wait for a single button click or select menu interaction matching `filter`.
+   * Wait for a single clickable or dropdown action matching `filter`.
    */
-  async awaitMessageComponent(options: AwaitComponentOptions = {}): Promise<Interaction> {
+  async awaitAction(options: AwaitActionOptions = {}): Promise<Action> {
     const timeoutMs = options.time ?? 15_000;
-    return new Promise<Interaction>((resolve, reject) => {
+    return new Promise<Action>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
 
-      const finish = (err?: Error, value?: Interaction) => {
+      const finish = (err?: Error, value?: Action) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        this.client.off('interactionCreate', onInteraction);
+        this.agent.off('onAction', onAction);
         if (err) {
           reject(err);
         } else if (value) {
@@ -172,67 +221,63 @@ export class Message {
         }
       };
 
-      const onInteraction = async (interaction: Interaction) => {
-        if (!interaction.isMessageComponent()) return;
-        if (
-          this.id &&
-          interaction.messageId &&
-          interaction.messageId !== this.id
-        ) {
+      const onAction = async (action: Action) => {
+        if (!matchesComponentFilter(action, options.componentType)) return;
+        if (this.id && action.messageId && action.messageId !== this.id) {
           return;
         }
-        if (
-          interaction.channelId &&
-          this.channelId &&
-          interaction.channelId !== this.channelId
-        ) {
+        if (action.channelId && this.channelId && action.channelId !== this.channelId) {
           return;
         }
-        if (options.componentType === 'button' && !interaction.isButton()) return;
-        if (options.componentType === 'select' && !interaction.isSelectMenu()) return;
 
         if (options.filter) {
           try {
-            const matched = await options.filter(interaction);
+            const matched = await options.filter(action);
             if (!matched) return;
           } catch (err: any) {
             finish(err instanceof Error ? err : new Error(String(err)));
             return;
           }
         }
-        finish(undefined, interaction);
+        finish(undefined, action);
       };
 
       timer = setTimeout(() => {
-        finish(
-          new Error(`Collector received no matching interactions within ${timeoutMs}ms`)
-        );
+        finish(new Error(`Collector received no matching actions within ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref();
 
-      this.client.on('interactionCreate', onInteraction);
+      this.agent.on('onAction', onAction);
     });
   }
 
-  createMessageComponentCollector(options: AwaitComponentOptions = {}): ComponentCollector {
-    const collector = new ComponentCollector(() => {
-      this.client.off('interactionCreate', onInteraction);
+  /** @deprecated Use `awaitAction` instead */
+  async awaitMessageComponent(options: AwaitActionOptions = {}): Promise<Action> {
+    return this.awaitAction(options);
+  }
+
+  createActionCollector(options: AwaitActionOptions = {}): ActionCollector {
+    const collector = new ActionCollector(() => {
+      this.agent.off('onAction', onAction);
     }, options.time);
 
-    const onInteraction = async (interaction: Interaction) => {
-      if (!interaction.isMessageComponent()) return;
-      if (this.id && interaction.messageId && interaction.messageId !== this.id) return;
-      if (options.componentType === 'button' && !interaction.isButton()) return;
-      if (options.componentType === 'select' && !interaction.isSelectMenu()) return;
+    const onAction = async (action: Action) => {
+      if (!matchesComponentFilter(action, options.componentType)) return;
+      if (this.id && action.messageId && action.messageId !== this.id) return;
       if (options.filter) {
-        const matched = await options.filter(interaction);
+        const matched = await options.filter(action);
         if (!matched) return;
       }
-      collector.collected.push(interaction);
-      collector.emit('collect', interaction);
+      collector.collected.push(action);
+      collector.emit('collect', action);
     };
 
-    this.client.on('interactionCreate', onInteraction);
+    this.agent.on('onAction', onAction);
     return collector;
+  }
+
+  /** @deprecated Use `createActionCollector` instead */
+  createMessageComponentCollector(options: AwaitActionOptions = {}): ActionCollector {
+    return this.createActionCollector(options);
   }
 }

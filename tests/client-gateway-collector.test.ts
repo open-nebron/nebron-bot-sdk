@@ -2,13 +2,14 @@ import http from 'node:http';
 import { describe, it, expect, afterEach } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  Client,
-  EmbedBuilder,
+  Agent,
+  CardBuilder,
+  ClickableBuilder,
+  FormBuilder,
   GatewayOpcode,
-  Intents,
-  ModalBuilder,
+  NebronApp,
+  PanelBuilder,
+  Scopes,
 } from '../src/index.js';
 
 interface TestServer {
@@ -55,8 +56,8 @@ async function createMockGatewayServer(): Promise<TestServer> {
               conversationId: 'conv_test_1',
               senderId: 'bot_123',
               body: parsedBody?.content ?? '',
-              embeds: parsedBody?.embeds,
-              components: parsedBody?.components,
+              cards: parsedBody?.cards,
+              panels: parsedBody?.panels,
             },
           })
         );
@@ -64,12 +65,12 @@ async function createMockGatewayServer(): Promise<TestServer> {
       }
 
       if (req.url?.includes('/callback')) {
-        const isModal = parsedBody?.type === 'modal';
-        res.writeHead(isModal ? 202 : 201, { 'Content-Type': 'application/json' });
+        const isForm = parsedBody?.type === 'form' || parsedBody?.type === 'modal';
+        res.writeHead(isForm ? 202 : 201, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             ok: true,
-            data: isModal
+            data: isForm
               ? undefined
               : {
                   id: 'msg_eph_1',
@@ -104,7 +105,7 @@ async function createMockGatewayServer(): Promise<TestServer> {
           shard: [0, 1],
           bot: {
             id: 'bot_123',
-            name: 'SdkTestBot',
+            name: 'SdkTestAgent',
             avatarUrl: null,
             ownerId: 'user_owner',
             flags: 13,
@@ -141,14 +142,14 @@ async function createMockGatewayServer(): Promise<TestServer> {
   };
 }
 
-describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () => {
+describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
   let mockServer: TestServer | null = null;
-  let client: Client | null = null;
+  let agent: Agent | null = null;
 
   afterEach(async () => {
-    if (client) {
-      await client.destroy();
-      client = null;
+    if (agent) {
+      agent.destroy();
+      agent = null;
     }
     if (mockServer) {
       await mockServer.close();
@@ -156,33 +157,35 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
     }
   });
 
-  it('logs in, receives READY, responds to messageCreate, and resolves awaitMessageComponent on button click', async () => {
+  it('logs in via Agent, receives READY, handles onMessage with cards/panels, and resolves awaitAction', async () => {
     mockServer = await createMockGatewayServer();
-    client = new Client({
-      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+    expect(NebronApp).toBe(Agent);
+
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent],
       baseUrl: mockServer.baseUrl,
     });
 
-    await client.login('nb_bot_secret_token');
-    expect(client.user?.id).toBe('bot_123');
-    expect(client.user?.isBot).toBe(true);
-    expect(client.spaces).toHaveLength(1);
+    await agent.login('nb_bot_secret_token');
+    expect(agent.user?.id).toBe('bot_123');
+    expect(agent.user?.isBot).toBe(true);
+    expect(agent.spaces).toHaveLength(1);
 
     const collectorResultPromise = new Promise<string>((resolve) => {
-      client!.on('messageCreate', async (msg) => {
-        if (msg.content !== '!menu') return;
+      agent!.onMessage(async (msg) => {
+        if (msg.content !== '!ping') return;
+        const card = new CardBuilder().setTitle('Pong!').setColor('#00ff00');
+        const clickable = new ClickableBuilder().setId('go_btn').setLabel('Click Me');
+        const panel = new PanelBuilder().addClickable(clickable);
+
         const sent = await msg.reply({
           content: 'Click the button',
-          embeds: [new EmbedBuilder().setTitle('Menu').setColor('#5865f2')],
-          components: [
-            new ActionRowBuilder().addComponents(
-              new ButtonBuilder().setCustomId('go_btn').setLabel('Go').setStyle('Primary')
-            ),
-          ],
+          cards: [card],
+          panels: [panel],
         });
 
-        const clicked = await sent.awaitMessageComponent({
-          filter: (i) => i.customId === 'go_btn' && i.userId === 'user_42',
+        const clicked = await sent.awaitAction({
+          filter: (a) => a.customId === 'go_btn' && a.userId === 'user_42',
           time: 3000,
         });
         await clicked.reply({ content: 'Confirmed!', ephemeral: true });
@@ -193,7 +196,6 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
     const sock = mockServer.getSocket()!;
     expect(sock).toBeTruthy();
 
-    // Simulate incoming MESSAGE_CREATE
     sock.send(
       JSON.stringify({
         op: GatewayOpcode.DISPATCH,
@@ -204,16 +206,14 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
           channelId: 'conv_test_1',
           spaceId: 'space_1',
           authorId: 'user_42',
-          content: '!menu',
+          content: '!ping',
           encrypted: false,
         },
       })
     );
 
-    // Wait briefly for msg.reply to finish posting
     await new Promise((r) => setTimeout(r, 40));
 
-    // Simulate incoming button INTERACTION_CREATE on the bot message
     sock.send(
       JSON.stringify({
         op: GatewayOpcode.DISPATCH,
@@ -227,19 +227,25 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
           channelId: 'conv_test_1',
           messageId: 'msg_bot_reply_99',
           userId: 'user_42',
-          type: 'button',
-          data: { customId: 'go_btn' },
+          type: 'clickable',
+          data: { id: 'go_btn' },
         },
       })
     );
 
-    const matchedCustomId = await collectorResultPromise;
-    expect(matchedCustomId).toBe('go_btn');
+    const matchedId = await collectorResultPromise;
+    expect(matchedId).toBe('go_btn');
 
     const postMsg = mockServer.requests.find((r) => r.url === '/channels/conv_test_1/messages');
     expect(postMsg).toBeTruthy();
-    expect(postMsg!.body.embeds[0].title).toBe('Menu');
-    expect(postMsg!.body.components[0].components[0].customId).toBe('go_btn');
+    expect(postMsg!.body.cards[0].title).toBe('Pong!');
+    expect(postMsg!.body.panels[0].type).toBe('panel');
+    expect(postMsg!.body.panels[0].components[0]).toEqual({
+      type: 'clickable',
+      id: 'go_btn',
+      label: 'Click Me',
+      style: 'Primary',
+    });
 
     const callbackReq = mockServer.requests.find((r) => r.url.includes('/interactions/int_900/'));
     expect(callbackReq).toBeTruthy();
@@ -247,22 +253,35 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
     expect(callbackReq!.body.data.content).toBe('Confirmed!');
   });
 
-  it('supports slash commands triggering interaction.showModal(...) and rejects timed out collectors', async () => {
+  it('supports triggers with action.showForm(...), onMemberJoin, and rejects timed out collectors', async () => {
     mockServer = await createMockGatewayServer();
-    client = new Client({
-      intents: [Intents.Guilds, Intents.Interactions],
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Actions, Scopes.Members],
       baseUrl: mockServer.baseUrl,
     });
 
-    await client.login('nb_bot_secret_token');
+    await agent.login('nb_bot_secret_token');
 
-    client.on('interactionCreate', async (interaction) => {
-      if (interaction.isCommand() && interaction.commandName === 'form') {
-        const modal = new ModalBuilder()
-          .setCustomId('survey_modal')
+    await agent.triggers.register({
+      name: 'form',
+      description: 'Open quick survey form',
+    });
+    const regReq = mockServer.requests.find((r) => r.url === '/gateway/commands');
+    expect(regReq).toBeTruthy();
+    expect(regReq!.body.name).toBe('form');
+
+    let joinedUserId = '';
+    agent.onMemberJoin((payload) => {
+      joinedUserId = payload.userId;
+    });
+
+    agent.onAction(async (action) => {
+      if (action.isTrigger() && action.triggerName === 'form') {
+        const form = new FormBuilder()
+          .setId('survey_form')
           .setTitle('Quick Survey')
-          .addTextInput({ customId: 'answer', label: 'Your Answer', style: 'Short', required: true });
-        await interaction.showModal(modal);
+          .addInput({ id: 'answer', label: 'Your Answer', style: 'Short', required: true });
+        await action.showForm(form);
       }
     });
 
@@ -270,33 +289,40 @@ describe('nebron-bot-sdk Client, Gateway Events, Collectors & Interactions', () 
     sock.send(
       JSON.stringify({
         op: GatewayOpcode.DISPATCH,
-        t: 'INTERACTION_CREATE',
+        t: 'GUILD_MEMBER_ADD',
         s: 2,
+        d: { guildId: 'space_1', spaceId: 'space_1', userId: 'user_new_1' },
+      })
+    );
+    sock.send(
+      JSON.stringify({
+        op: GatewayOpcode.DISPATCH,
+        t: 'INTERACTION_CREATE',
+        s: 3,
         d: {
           interactionId: 'int_cmd_1',
           token: 'nb_int_cmd_1',
           botId: 'bot_123',
           channelId: 'conv_test_1',
           userId: 'user_42',
-          type: 'command',
-          data: { commandName: 'form' },
+          type: 'trigger',
+          data: { triggerName: 'form' },
         },
       })
     );
 
     await new Promise((r) => setTimeout(r, 40));
-    const modalCallback = mockServer.requests.find((r) =>
+    expect(joinedUserId).toBe('user_new_1');
+
+    const formCallback = mockServer.requests.find((r) =>
       r.url.includes('/interactions/int_cmd_1/')
     );
-    expect(modalCallback).toBeTruthy();
-    expect(modalCallback!.body.type).toBe('modal');
-    expect(modalCallback!.body.data.title).toBe('Quick Survey');
-    expect(modalCallback!.body.data.fields[0].customId).toBe('answer');
+    expect(formCallback).toBeTruthy();
+    expect(formCallback!.body.type).toBe('form');
+    expect(formCallback!.body.data.title).toBe('Quick Survey');
+    expect(formCallback!.body.data.fields[0].id).toBe('answer');
 
-    // Collector timeout rejection
-    const dummyMsg = await client.channels.send('conv_test_1', 'Waiting...');
-    await expect(
-      dummyMsg.awaitMessageComponent({ time: 50 })
-    ).rejects.toThrow(/within 50ms/);
+    const dummyMsg = await agent.channels.send('conv_test_1', 'Waiting...');
+    await expect(dummyMsg.awaitAction({ time: 50 })).rejects.toThrow(/within 50ms/);
   });
 });

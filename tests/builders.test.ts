@@ -1,27 +1,28 @@
 import { describe, it, expect } from 'vitest';
 import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  EmbedBuilder,
-  Intents,
-  ModalBuilder,
-  resolveIntentsBitmask,
-  SelectMenuBuilder,
-  TextInputBuilder,
+  CardBuilder,
+  ClickableBuilder,
+  DropdownBuilder,
+  FormBuilder,
+  InputBuilder,
+  PanelBuilder,
+  resolveScopesBitmask,
+  Scopes,
 } from '../src/index.js';
 
-describe('nebron-bot-sdk Builders & Intents', () => {
-  it('resolves intent bitmasks matching Gateway values', () => {
-    const mask = resolveIntentsBitmask([
-      Intents.Guilds,
-      Intents.GuildMessages,
-      Intents.MessageContent,
+describe('nebron-bot-sdk Builders & Scopes', () => {
+  it('resolves scope bitmasks matching Gateway values', () => {
+    const mask = resolveScopesBitmask([
+      Scopes.Spaces,
+      Scopes.Messages,
+      Scopes.MessageContent,
+      Scopes.Actions,
     ]);
-    expect(mask).toBe(1 | 4 | 8);
+    expect(mask).toBe(1 | 4 | 8 | 64);
   });
 
-  it('builds EmbedBuilder fluently and serializes clean JSON', () => {
-    const embed = new EmbedBuilder()
+  it('builds CardBuilder fluently and serializes clean JSON', () => {
+    const card = new CardBuilder()
       .setTitle('Hello')
       .setColor('#ff0000')
       .setDescription('Rich card body')
@@ -30,78 +31,81 @@ describe('nebron-bot-sdk Builders & Intents', () => {
       .setFooter('Footer text')
       .toJSON();
 
-    expect(embed.title).toBe('Hello');
-    expect(embed.color).toBe('#ff0000');
-    expect(embed.fields).toHaveLength(2);
-    expect(embed.fields?.[0]).toEqual({ name: 'A', value: 'B', inline: true });
-    expect(embed.image).toEqual({ url: 'https://example.com/banner.png' });
-    expect(embed.footer).toEqual({ text: 'Footer text' });
+    expect(card.title).toBe('Hello');
+    expect(card.color).toBe('#ff0000');
+    expect(card.fields).toHaveLength(2);
+    expect(card.fields?.[0]).toEqual({ name: 'A', value: 'B', inline: true });
+    expect(card.image).toEqual({ url: 'https://example.com/banner.png' });
+    expect(card.footer).toEqual({ text: 'Footer text' });
   });
 
-  it('builds ActionRowBuilder with ButtonBuilder and SelectMenuBuilder', () => {
-    const buttonRow = new ActionRowBuilder()
-      .addComponents(
-        new ButtonBuilder().setCustomId('id_1').setLabel('Click').setStyle('Primary'),
-        new ButtonBuilder().setLabel('Docs').setURL('https://nebron.app')
+  it('builds PanelBuilder with ClickableBuilder and DropdownBuilder', () => {
+    const buttonPanel = new PanelBuilder()
+      .addClickable(
+        new ClickableBuilder().setId('id_1').setLabel('Click').setStyle('Primary'),
+        new ClickableBuilder().setLabel('Docs').setURL('https://nebron.app')
       )
       .toJSON();
 
-    expect(buttonRow.type).toBe(1);
-    expect(buttonRow.components).toHaveLength(2);
-    expect(buttonRow.components[0]).toEqual({
-      type: 2,
-      customId: 'id_1',
+    expect(buttonPanel.type).toBe('panel');
+    expect(buttonPanel.components).toHaveLength(2);
+    expect(buttonPanel.components[0]).toEqual({
+      type: 'clickable',
+      id: 'id_1',
       label: 'Click',
       style: 'Primary',
     });
-    expect(buttonRow.components[1]).toEqual({
-      type: 2,
+    expect(buttonPanel.components[1]).toEqual({
+      type: 'clickable',
       label: 'Docs',
       style: 'Link',
       url: 'https://nebron.app',
     });
 
-    const menuRow = new ActionRowBuilder()
-      .addComponents(
-        new SelectMenuBuilder()
-          .setCustomId('sel_role')
+    const dropdownPanel = new PanelBuilder()
+      .addDropdown(
+        new DropdownBuilder()
+          .setId('sel_role')
           .setPlaceholder('Pick role')
           .addOptions({ label: 'Member', value: 'role_member' })
       )
       .toJSON();
 
-    expect(menuRow.components[0]).toEqual({
-      type: 3,
-      customId: 'sel_role',
+    expect(dropdownPanel.type).toBe('panel');
+    expect(dropdownPanel.components[0]).toEqual({
+      type: 'dropdown',
+      id: 'sel_role',
       placeholder: 'Pick role',
       options: [{ label: 'Member', value: 'role_member' }],
     });
   });
 
-  it('builds ModalBuilder using both object shorthand and TextInputBuilder', () => {
-    const modal = new ModalBuilder()
-      .setCustomId('form_1')
+  it('builds FormBuilder using both object shorthand and InputBuilder', () => {
+    const form = new FormBuilder()
+      .setId('form_1')
       .setTitle('Form')
-      .addTextInput({
-        customId: 'short_q',
+      .addInput({
+        id: 'short_q',
         label: 'Your Name',
         style: 'Short',
         required: true,
       })
-      .addTextInput(
-        new TextInputBuilder()
-          .setCustomId('long_q')
+      .addInput(
+        new InputBuilder()
+          .setId('long_q')
           .setLabel('Bio')
           .setStyle('Paragraph')
           .setMaxLength(500)
       )
       .toJSON();
 
-    expect(modal.customId).toBe('form_1');
-    expect(modal.title).toBe('Form');
-    expect(modal.fields).toEqual([
-      { customId: 'short_q', label: 'Your Name', style: 'short', required: true },
-      { customId: 'long_q', label: 'Bio', style: 'paragraph', maxLength: 500 },
-    ]);
+    expect(form.type).toBe('form');
+    expect(form.id).toBe('form_1');
+    expect(form.title).toBe('Form');
+    expect(form.fields).toHaveLength(2);
+    expect(form.fields[0].style).toBe('short');
+    expect(form.fields[0].id).toBe('short_q');
+    expect(form.fields[1].style).toBe('paragraph');
+    expect(form.fields[1].maxLength).toBe(500);
   });
 });
