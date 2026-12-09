@@ -80,6 +80,23 @@ async function createMockGatewayServer(): Promise<TestServer> {
         return;
       }
 
+      if (req.method === 'GET' && req.url?.startsWith('/users/')) {
+        const uid = decodeURIComponent(req.url.slice('/users/'.length));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            user: {
+              id: uid,
+              userId: uid,
+              username: `handle_${uid}`,
+              name: `User ${uid}`,
+              isBot: false,
+            },
+          })
+        );
+        return;
+      }
+
       if (req.url?.includes('/messages')) {
         res.writeHead(201, {
           'Content-Type': 'application/json',
@@ -88,11 +105,14 @@ async function createMockGatewayServer(): Promise<TestServer> {
         });
         res.end(
           JSON.stringify({
+            conversationId: req.url.includes('/users/') ? 'dm_user_99' : 'conv_test_1',
             data: {
               id: 'msg_bot_reply_99',
-              conversationId: 'conv_test_1',
+              conversationId: req.url.includes('/users/') ? 'dm_user_99' : 'conv_test_1',
               senderId: 'bot_123',
               body: parsedBody?.content ?? '',
+              replyToId: parsedBody?.message_reference?.message_id ?? null,
+              message_reference: parsedBody?.message_reference ?? null,
               cards: parsedBody?.cards,
               panels: parsedBody?.panels,
             },
@@ -630,5 +650,72 @@ describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
     expect(
       reqs.find((r) => r.method === 'DELETE' && r.url === '/spaces/space_1/members/user_99/roles/role-id')
     ).toBeTruthy();
+  });
+
+  it('supports inline message_reference replies, agent.users.fetch/send DMs, and unreact', async () => {
+    mockServer = await createMockGatewayServer();
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.DirectMessages],
+      baseUrl: mockServer.baseUrl,
+    });
+    await agent.login('nb_bot_secret_token');
+
+    const replyDone = new Promise<Message>((resolve) => {
+      agent!.on('message', async (msg) => {
+        if (msg.content === 'hello') {
+          await msg.react('+1');
+          await msg.unreact('+1');
+          const replied = await msg.reply('Hi there!');
+          resolve(replied);
+        }
+      });
+    });
+
+    const sock = mockServer.getSocket()!;
+    sock.send(
+      JSON.stringify({
+        op: GatewayOpcode.DISPATCH,
+        t: 'MESSAGE_CREATE',
+        s: 2,
+        d: {
+          id: 'incoming_msg_77',
+          channelId: 'ch_1',
+          spaceId: 'space_1',
+          authorId: 'user_99',
+          content: 'hello',
+        },
+      })
+    );
+
+    const replied = await replyDone;
+    expect(replied.replyToId).toBe('incoming_msg_77');
+    expect(replied.messageReference).toEqual({ message_id: 'incoming_msg_77' });
+
+    const fetchedUser = await agent.users.fetch('user_99');
+    expect(fetchedUser.id).toBe('user_99');
+    expect(fetchedUser.username).toBe('handle_user_99');
+
+    const dmMsg = await fetchedUser.send('Here is your private verification code: 1234');
+    expect(dmMsg.conversationId).toBe('dm_user_99');
+
+    const reqs = mockServer.requests;
+    expect(
+      reqs.find((r) => r.method === 'POST' && r.url === '/channels/ch_1/messages')?.body
+    ).toEqual({
+      content: 'Hi there!',
+      message_reference: { message_id: 'incoming_msg_77' },
+    });
+    expect(
+      reqs.find((r) => r.method === 'PUT' && r.url === '/channels/ch_1/messages/incoming_msg_77/reactions/%2B1')
+    ).toBeTruthy();
+    expect(
+      reqs.find((r) => r.method === 'DELETE' && r.url === '/channels/ch_1/messages/incoming_msg_77/reactions/%2B1')
+    ).toBeTruthy();
+    expect(reqs.find((r) => r.method === 'GET' && r.url === '/users/user_99')).toBeTruthy();
+    expect(
+      reqs.find((r) => r.method === 'POST' && r.url === '/users/user_99/messages')?.body
+    ).toEqual({
+      content: 'Here is your private verification code: 1234',
+    });
   });
 });

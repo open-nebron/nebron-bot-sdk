@@ -9,6 +9,8 @@ export interface MessagePayloadOptions {
   content?: string;
   cards?: Array<CardBuilder | CardData | Record<string, unknown>>;
   panels?: Array<PanelBuilder | PanelData | Record<string, unknown>>;
+  message_reference?: { message_id: string };
+  replyToId?: string;
   /** @deprecated Use `cards` instead */
   embeds?: Array<CardBuilder | CardData | Record<string, unknown>>;
   /** @deprecated Use `panels` instead */
@@ -31,16 +33,20 @@ export function serializeMessageOptions(input: MessageReplyInput): {
   content: string;
   cards?: Array<Record<string, unknown>>;
   panels?: Array<Record<string, unknown>>;
+  message_reference?: { message_id: string };
 } {
   if (typeof input === 'string') {
     return { content: input };
   }
   const cards = toPlainArray(input.cards ?? input.embeds);
   const panels = toPlainArray(input.panels ?? input.components);
+  const ref =
+    input.message_reference ?? (input.replyToId ? { message_id: input.replyToId } : undefined);
   return {
     content: input.content ?? '',
     ...(cards && cards.length > 0 ? { cards } : {}),
     ...(panels && panels.length > 0 ? { panels } : {}),
+    ...(ref ? { message_reference: ref } : {}),
   };
 }
 
@@ -98,6 +104,8 @@ export interface RawGatewayMessage {
   metadataOnly?: boolean;
   timestamp?: string;
   createdAt?: string;
+  replyToId?: string | null;
+  message_reference?: { message_id: string } | null;
   cards?: Array<Record<string, unknown>>;
   panels?: Array<Record<string, unknown>>;
   embeds?: Array<Record<string, unknown>>;
@@ -127,6 +135,8 @@ export class Message {
   public readonly authorId: string | null;
   public readonly member: Member | null;
   public readonly content: string | null;
+  public readonly replyToId: string | null;
+  public readonly messageReference: { message_id: string } | null;
   public readonly encrypted: boolean;
   public readonly metadataOnly: boolean;
   public readonly createdAt: string;
@@ -148,6 +158,8 @@ export class Message {
         ? new Member(this.agent, { userId: this.authorId, spaceId: this.spaceId })
         : null;
     this.content = raw.content !== undefined ? raw.content : (raw.body ?? '');
+    this.replyToId = raw.replyToId ?? raw.message_reference?.message_id ?? null;
+    this.messageReference = this.replyToId ? { message_id: this.replyToId } : null;
     this.encrypted = Boolean(raw.encrypted);
     this.metadataOnly = Boolean(raw.metadataOnly);
     this.createdAt = raw.timestamp ?? raw.createdAt ?? new Date().toISOString();
@@ -179,7 +191,19 @@ export class Message {
   }
 
   async reply(input: MessageReplyInput): Promise<Message> {
-    return this.agent.channels.send(this.channelId, input);
+    const opts: MessagePayloadOptions =
+      typeof input === 'string'
+        ? {
+            content: input,
+            ...(this.id ? { message_reference: { message_id: this.id } } : {}),
+          }
+        : {
+            ...input,
+            ...(this.id && !input.message_reference && !input.replyToId
+              ? { message_reference: { message_id: this.id } }
+              : {}),
+          };
+    return this.agent.channels.send(this.channelId, opts);
   }
 
   async edit(input: MessageReplyInput): Promise<Message> {
@@ -215,6 +239,21 @@ export class Message {
       'PUT',
       `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}/reactions/${encodeURIComponent(clean)}`
     );
+  }
+
+  async unreact(emoji: string): Promise<void> {
+    const clean = emoji.trim();
+    if (!clean) {
+      throw new Error('Reaction emoji must not be empty');
+    }
+    await this.agent.rest.request(
+      'DELETE',
+      `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}/reactions/${encodeURIComponent(clean)}`
+    );
+  }
+
+  async removeReaction(emoji: string): Promise<void> {
+    return this.unreact(emoji);
   }
 
   async startThread(options: {

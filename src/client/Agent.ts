@@ -10,6 +10,7 @@ import {
   type RawGatewayMessage,
 } from '../structures/Message.js';
 import { VoiceAudioStream, type VoiceJoinResponse } from '../voice/VoiceAudioStream.js';
+import { User, type RawUserProfile } from '../structures/User.js';
 
 export interface BotUserProfile {
   id: string;
@@ -238,6 +239,28 @@ export class Agent extends EventEmitter {
     },
     triggerTyping: async (channelId: string): Promise<void> => {
       await this.rest.request('POST', `/channels/${encodeURIComponent(channelId)}/typing`);
+    },
+  };
+
+  public readonly users = {
+    fetch: async (userId: string): Promise<User> => {
+      const res = await this.rest.request<{ user?: RawUserProfile } & RawUserProfile>(
+        'GET',
+        `/users/${encodeURIComponent(userId)}`
+      );
+      return new User(this, res.user ?? res);
+    },
+    send: async (userId: string, input: MessageReplyInput): Promise<Message> => {
+      const payload = serializeMessageOptions(input);
+      const res = await this.rest.request<{ data: RawGatewayMessage; conversationId?: string }>(
+        'POST',
+        `/users/${encodeURIComponent(userId)}/messages`,
+        payload
+      );
+      return new Message(this, {
+        ...res.data,
+        channelId: res.conversationId ?? res.data.conversationId ?? '',
+      });
     },
   };
 
