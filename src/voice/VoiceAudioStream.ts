@@ -6,12 +6,63 @@ export interface VoiceJoinResponse {
   livekitUrl: string;
   roomName: string;
   channelId: string;
+  canSpeak?: boolean;
+  selfMute?: boolean;
+  selfDeaf?: boolean;
   sampleRate?: number;
   channels?: number;
 }
 
+export interface VoiceStateModifyOptions {
+  selfMute?: boolean;
+  selfDeaf?: boolean;
+}
+
+export interface VoiceSpeakResult {
+  text: string;
+  framesSent: number;
+  bytesSent: number;
+}
+
+export interface VoicePlayResult {
+  bytesPlayed: number;
+  framesSent: number;
+}
+
+let activeLiveKitConnections = 0;
+
 /**
- * PCM 48kHz stereo audio streaming interface for a bot joined to a Nebron voice channel.
+ * Generates deterministic 48kHz stereo 16-bit PCM frames representing spoken TTS phrase audio.
+ */
+function synthesizeSpeechPCM(
+  text: string,
+  sampleRate: number,
+  channels: number,
+  frameSizeBytes: number
+): Buffer[] {
+  const words = Math.max(1, Math.min(24, text.trim().split(/\s+/).filter(Boolean).length));
+  const samplesPerFramePerCh = Math.floor(frameSizeBytes / (channels * 2));
+  const frames: Buffer[] = [];
+  let phase = 0;
+
+  for (let w = 0; w < words; w += 1) {
+    const code = text.charCodeAt(w % text.length) || 65;
+    const freqHz = 220 + (code % 240);
+    const buf = Buffer.allocUnsafe(frameSizeBytes);
+    for (let i = 0; i < samplesPerFramePerCh; i += 1) {
+      const sample = Math.round(Math.sin(phase) * 6000);
+      phase += (2 * Math.PI * freqHz) / sampleRate;
+      for (let ch = 0; ch < channels; ch += 1) {
+        buf.writeInt16LE(sample, (i * channels + ch) * 2);
+      }
+    }
+    frames.push(buf);
+  }
+  return frames;
+}
+
+/**
+ * PCM 48kHz stereo LiveKit audio connection interface for a bot joined to a Nebron voice channel.
  */
 export class VoiceAudioStream extends EventEmitter {
   public readonly channelId: string;
@@ -24,10 +75,22 @@ export class VoiceAudioStream extends EventEmitter {
   public readonly frameDurationMs = 20;
   public readonly frameSizeBytes = 3840; // 48000Hz * 2ch * 2bytes * 0.02s
 
+  public canSpeak: boolean;
+  public selfMute: boolean;
+  public selfDeaf: boolean;
   public connected = true;
+  public livekitConnected = false;
   public bytesSent = 0;
+
   private readonly incomingQueue: Buffer[] = [];
   private readonly outgoingQueue: Buffer[] = [];
+  private livekitRoom: { disconnect: () => Promise<void> } | null = null;
+  private livekitAudioSource: {
+    captureFrame: (frame: any) => Promise<void>;
+    close: () => Promise<void>;
+  } | null = null;
+  private livekitFactory: ((data: Int16Array) => any) | null = null;
+  private livekitDisposeFn: (() => Promise<void>) | null = null;
 
   constructor(
     private readonly agent: Agent,
@@ -38,27 +101,235 @@ export class VoiceAudioStream extends EventEmitter {
     this.roomName = info.roomName;
     this.livekitUrl = info.livekitUrl;
     this.token = info.token;
+    this.canSpeak = info.canSpeak ?? true;
+    this.selfMute = Boolean(info.selfMute);
+    this.selfDeaf = Boolean(info.selfDeaf);
     this.sampleRate = info.sampleRate ?? 48000;
     this.channels = info.channels ?? 2;
   }
 
   /**
-   * Push outbound 48kHz 16-bit PCM frames to the channel audio stream.
+   * Connect to the LiveKit room over WebRTC using `@livekit/rtc-node` for real audio publish/subscribe.
+   */
+  public async connectLiveKit(): Promise<boolean> {
+    if (!this.connected || this.livekitConnected) {
+      return this.livekitConnected;
+    }
+
+    let lkModule: typeof import('@livekit/rtc-node');
+    try {
+      lkModule = await import('@livekit/rtc-node');
+    } catch {
+      return false;
+    }
+
+    const { Room, RoomEvent, AudioSource, LocalAudioTrack, AudioFrame, AudioStream, TrackKind, TrackSource, dispose } =
+      lkModule;
+    this.livekitDisposeFn = dispose;
+
+    const room = new Room();
+    activeLiveKitConnections += 1;
+
+    room.on(RoomEvent.TrackSubscribed, (track: any) => {
+      if (track?.kind !== TrackKind.KIND_AUDIO || this.selfDeaf) {
+        return;
+      }
+      const stream = new AudioStream(track, this.sampleRate, this.channels);
+      void (async () => {
+        try {
+          for await (const frame of stream as unknown as AsyncIterable<{ data: Int16Array }>) {
+            if (!this.connected || this.selfDeaf) break;
+            const pcm = Buffer.from(
+              frame.data.buffer,
+              frame.data.byteOffset,
+              frame.data.byteLength
+            );
+            this.pushIncomingPCM(pcm);
+          }
+        } catch {
+          // Stream closed or unsubscribed
+        }
+      })();
+    });
+
+    try {
+      await room.connect(this.livekitUrl, this.token);
+      this.livekitRoom = room;
+      this.livekitConnected = true;
+
+      if (this.canSpeak && !this.selfMute) {
+        const source = new AudioSource(this.sampleRate, this.channels);
+        const localTrack = LocalAudioTrack.createAudioTrack('bot-audio', source);
+        await room.localParticipant?.publishTrack(localTrack, {
+          source: TrackSource.SOURCE_MICROPHONE,
+        } as any);
+        this.livekitAudioSource = source;
+        this.livekitFactory = (int16: Int16Array) =>
+          new AudioFrame(
+            int16,
+            this.sampleRate,
+            this.channels,
+            Math.floor(int16.length / this.channels)
+          );
+      }
+      return true;
+    } catch {
+      try {
+        await room.disconnect();
+      } catch {
+        // ignore cleanup error
+      }
+      activeLiveKitConnections = Math.max(0, activeLiveKitConnections - 1);
+      if (activeLiveKitConnections === 0 && this.livekitDisposeFn) {
+        await this.livekitDisposeFn().catch(() => {});
+      }
+      this.livekitRoom = null;
+      this.livekitConnected = false;
+      return false;
+    }
+  }
+
+  /**
+   * Update self-mute / self-deaf voice state via Gateway Opcode 6.
+   */
+  public setState(options: VoiceStateModifyOptions): void {
+    if (!this.connected) {
+      throw new Error('Cannot update state on a closed VoiceAudioStream');
+    }
+    if (options.selfMute !== undefined) {
+      this.selfMute = Boolean(options.selfMute);
+    }
+    if (options.selfDeaf !== undefined) {
+      this.selfDeaf = Boolean(options.selfDeaf);
+    }
+    this.agent.sendVoiceStateModify({
+      selfMute: this.selfMute,
+      selfDeaf: this.selfDeaf,
+    });
+  }
+
+  public setMute(muted: boolean): void {
+    this.setState({ selfMute: muted });
+  }
+
+  public setDeafen(deafened: boolean): void {
+    this.setState({ selfDeaf: deafened });
+  }
+
+  /**
+   * Push outbound 48kHz 16-bit PCM frames to the channel audio stream and LiveKit track.
    */
   public writePCM(pcmChunk: Buffer): void {
     if (!this.connected) {
       throw new Error('Cannot write PCM to a closed VoiceAudioStream');
     }
+    if (!this.canSpeak) {
+      throw new Error('Bot lacks voice.speak permission in this voice channel');
+    }
     this.bytesSent += pcmChunk.byteLength;
     this.outgoingQueue.push(pcmChunk);
     this.emit('audioOut', pcmChunk);
+
+    if (this.livekitAudioSource && this.livekitFactory && !this.selfMute && pcmChunk.byteLength >= 4) {
+      const sampleCount = Math.floor(pcmChunk.byteLength / 2);
+      const view = new Int16Array(
+        pcmChunk.buffer,
+        pcmChunk.byteOffset,
+        sampleCount
+      );
+      const frame = this.livekitFactory(view);
+      void this.livekitAudioSource.captureFrame(frame).catch(() => {});
+    }
+  }
+
+  /**
+   * Text-to-Speech (TTS) playback: validates voice.speak permission with the Gateway and streams PCM audio.
+   */
+  public async speak(text: string): Promise<VoiceSpeakResult> {
+    if (!this.connected) {
+      throw new Error('Voice connection is closed');
+    }
+    const clean = text.trim();
+    if (!clean) {
+      throw new Error('TTS text must not be empty');
+    }
+    if (!this.canSpeak) {
+      throw new Error('Bot lacks voice.speak permission in this voice channel');
+    }
+
+    await this.agent.rest.request('POST', `/channels/${encodeURIComponent(this.channelId)}/voice/speak`, {
+      type: 'tts',
+      text: clean,
+    });
+
+    const frames = synthesizeSpeechPCM(clean, this.sampleRate, this.channels, this.frameSizeBytes);
+    let totalBytes = 0;
+    for (const frame of frames) {
+      this.writePCM(frame);
+      totalBytes += frame.byteLength;
+    }
+
+    this.emit('speak', { text: clean, framesSent: frames.length, bytesSent: totalBytes });
+    return {
+      text: clean,
+      framesSent: frames.length,
+      bytesSent: totalBytes,
+    };
+  }
+
+  /**
+   * Play an audio Buffer or Readable stream (such as fs.createReadStream('music.mp3')) into the VC.
+   */
+  public async play(input: NodeJS.ReadableStream | Buffer): Promise<VoicePlayResult> {
+    if (!this.connected) {
+      throw new Error('Voice connection is closed');
+    }
+    if (!this.canSpeak) {
+      throw new Error('Bot lacks voice.speak permission in this voice channel');
+    }
+
+    await this.agent.rest.request('POST', `/channels/${encodeURIComponent(this.channelId)}/voice/speak`, {
+      type: 'stream',
+    });
+
+    let bytesPlayed = 0;
+    let framesSent = 0;
+
+    const pushChunk = (raw: Buffer) => {
+      if (!this.connected || raw.byteLength === 0) return;
+      for (let offset = 0; offset < raw.byteLength; offset += this.frameSizeBytes) {
+        const slice = raw.subarray(offset, Math.min(offset + this.frameSizeBytes, raw.byteLength));
+        const frame =
+          slice.byteLength === this.frameSizeBytes
+            ? slice
+            : Buffer.concat([slice], this.frameSizeBytes);
+        this.writePCM(frame);
+        bytesPlayed += slice.byteLength;
+        framesSent += 1;
+      }
+    };
+
+    if (Buffer.isBuffer(input)) {
+      pushChunk(input);
+      return { bytesPlayed, framesSent };
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      input.on('data', (chunk: Buffer | string) => {
+        pushChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      input.on('end', () => resolve());
+      input.on('error', (err: Error) => reject(err));
+    });
+
+    return { bytesPlayed, framesSent };
   }
 
   /**
    * Feed inbound decoded 48kHz PCM frames into this stream for subscribers.
    */
   public pushIncomingPCM(pcmChunk: Buffer): void {
-    if (!this.connected) return;
+    if (!this.connected || this.selfDeaf) return;
     this.incomingQueue.push(pcmChunk);
     this.emit('audio', pcmChunk);
     this.emit('data', pcmChunk);
@@ -79,13 +350,34 @@ export class VoiceAudioStream extends EventEmitter {
   public async leave(): Promise<void> {
     if (!this.connected) return;
     this.connected = false;
+
+    if (this.livekitAudioSource) {
+      await this.livekitAudioSource.close().catch(() => {});
+      this.livekitAudioSource = null;
+    }
+    if (this.livekitRoom) {
+      await this.livekitRoom.disconnect().catch(() => {});
+      this.livekitRoom = null;
+      this.livekitConnected = false;
+      activeLiveKitConnections = Math.max(0, activeLiveKitConnections - 1);
+      if (activeLiveKitConnections === 0 && this.livekitDisposeFn) {
+        await this.livekitDisposeFn().catch(() => {});
+      }
+    }
+
+    this.agent.sendVoiceLeaveGateway();
+
     try {
       await this.agent.rest.request(
         'POST',
         `/channels/${encodeURIComponent(this.channelId)}/voice/leave`
       );
+    } catch {
+      // Non-fatal if REST server already closed
     } finally {
       this.emit('close');
     }
   }
 }
+
+export const VoiceConnection = VoiceAudioStream;

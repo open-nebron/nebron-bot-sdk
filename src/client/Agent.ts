@@ -210,22 +210,119 @@ export class Agent extends EventEmitter {
   private seq = 0;
   private destroyed = false;
   private currentPresence: AgentPresenceOptions | null = null;
+  private readonly voiceServerWaiters = new Map<
+    string,
+    { resolve: (payload: Record<string, any>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
 
   public user: BotUserProfile | null = null;
   public spaces: Array<{ id: string; permissions: string; installedBy: string }> = [];
 
   public readonly voice = {
-    join: async (channelId: string): Promise<VoiceAudioStream> => {
+    join: async (
+      channelId: string,
+      options?: { spaceId?: string; selfMute?: boolean; selfDeaf?: boolean; connectLiveKit?: boolean }
+    ): Promise<VoiceAudioStream> => {
       if ((this.scopesBitmask & Scopes.VoiceConnect) !== Scopes.VoiceConnect) {
         throw new Error('voice.connect scope (Scopes.VoiceConnect) is required to join voice channels');
       }
-      const res = await this.rest.request<VoiceJoinResponse>(
-        'POST',
-        `/channels/${encodeURIComponent(channelId)}/voice/join`
-      );
-      return new VoiceAudioStream(this, { ...res, channelId });
+
+      let joinInfo: VoiceJoinResponse;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        const d = await this.requestVoiceServerUpdate(channelId, options);
+        joinInfo = {
+          token: String(d.token ?? ''),
+          livekitUrl: String(d.livekit_url ?? d.livekitUrl ?? ''),
+          roomName: String(d.room_name ?? d.roomName ?? `space-voice-${channelId}`),
+          channelId: String(d.channel_id ?? d.channelId ?? channelId),
+          canSpeak: Boolean(d.can_speak ?? d.canSpeak ?? true),
+          selfMute: Boolean(d.self_mute ?? options?.selfMute ?? false),
+          selfDeaf: Boolean(d.self_deaf ?? options?.selfDeaf ?? false),
+          sampleRate: typeof d.sampleRate === 'number' ? d.sampleRate : 48000,
+          channels: typeof d.channels === 'number' ? d.channels : 2,
+        };
+      } else {
+        const res = await this.rest.request<VoiceJoinResponse>(
+          'POST',
+          `/channels/${encodeURIComponent(channelId)}/voice/join`
+        );
+        joinInfo = {
+          ...res,
+          channelId,
+          selfMute: Boolean(options?.selfMute),
+          selfDeaf: Boolean(options?.selfDeaf),
+        };
+      }
+
+      const connection = new VoiceAudioStream(this, joinInfo);
+      if (options?.connectLiveKit) {
+        await connection.connectLiveKit();
+      }
+      return connection;
     },
   };
+
+  private requestVoiceServerUpdate(
+    channelId: string,
+    options?: { spaceId?: string; selfMute?: boolean; selfDeaf?: boolean }
+  ): Promise<Record<string, any>> {
+    return new Promise((resolve, reject) => {
+      const existing = this.voiceServerWaiters.get(channelId);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.reject(new Error('Superseded by newer voice join request'));
+        this.voiceServerWaiters.delete(channelId);
+      }
+
+      const timer = setTimeout(() => {
+        this.voiceServerWaiters.delete(channelId);
+        reject(new Error(`Timed out waiting for Gateway Opcode 5 (VOICE_SERVER_UPDATE) for ${channelId}`));
+      }, 5000);
+      timer.unref();
+
+      this.voiceServerWaiters.set(channelId, { resolve, reject, timer });
+      this.ws!.send(
+        JSON.stringify({
+          op: GatewayOpcode.VOICE_STATE_UPDATE,
+          d: {
+            channel_id: channelId,
+            ...(options?.spaceId ? { space_id: options.spaceId } : {}),
+            self_mute: Boolean(options?.selfMute),
+            self_deaf: Boolean(options?.selfDeaf),
+          },
+        })
+      );
+    });
+  }
+
+  public sendVoiceStateModify(options: { selfMute?: boolean; selfDeaf?: boolean }): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          op: GatewayOpcode.VOICE_STATE_MODIFY,
+          d: {
+            ...(options.selfMute !== undefined ? { self_mute: Boolean(options.selfMute) } : {}),
+            ...(options.selfDeaf !== undefined ? { self_deaf: Boolean(options.selfDeaf) } : {}),
+          },
+        })
+      );
+    }
+  }
+
+  public sendVoiceLeaveGateway(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          op: GatewayOpcode.VOICE_STATE_UPDATE,
+          d: {
+            channel_id: null,
+            self_mute: false,
+            self_deaf: false,
+          },
+        })
+      );
+    }
+  }
 
   public readonly channels = {
     send: async (channelId: string, input: MessageReplyInput): Promise<Message> => {
@@ -564,6 +661,29 @@ export class Agent extends EventEmitter {
         }
 
         if (frame.op === GatewayOpcode.HEARTBEAT_ACK) {
+          return;
+        }
+
+        if (frame.op === GatewayOpcode.VOICE_SERVER_UPDATE) {
+          const payload = (frame.d ?? {}) as Record<string, any>;
+          const targetChannelId = String(payload.channel_id ?? payload.channelId ?? '');
+          const waiter =
+            this.voiceServerWaiters.get(targetChannelId) ??
+            Array.from(this.voiceServerWaiters.values())[0];
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            if (targetChannelId) {
+              this.voiceServerWaiters.delete(targetChannelId);
+            } else {
+              this.voiceServerWaiters.clear();
+            }
+            if (payload.error) {
+              waiter.reject(new Error(String(payload.message ?? payload.error)));
+            } else {
+              waiter.resolve(payload);
+            }
+          }
+          this.emit('voiceServerUpdate', payload);
           return;
         }
 

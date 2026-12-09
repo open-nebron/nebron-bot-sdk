@@ -180,6 +180,29 @@ async function createMockGatewayServer(): Promise<TestServer> {
       receivedFrames.push(parsed);
       if (parsed.op === GatewayOpcode.HEARTBEAT) {
         ws.send(JSON.stringify({ op: GatewayOpcode.HEARTBEAT_ACK }));
+      } else if (parsed.op === GatewayOpcode.VOICE_STATE_UPDATE) {
+        const ch = parsed.d?.channel_id ?? null;
+        ws.send(
+          JSON.stringify({
+            op: GatewayOpcode.VOICE_SERVER_UPDATE,
+            d: ch
+              ? {
+                  channel_id: ch,
+                  room_name: `space-voice-${ch}`,
+                  livekit_url: 'ws://localhost:7880',
+                  token: 'lk_jwt_bot_token',
+                  can_speak: true,
+                  self_mute: Boolean(parsed.d?.self_mute),
+                  self_deaf: Boolean(parsed.d?.self_deaf),
+                  sampleRate: 48000,
+                  channels: 2,
+                }
+              : {
+                  channel_id: null,
+                  connected: false,
+                },
+          })
+        );
       }
     });
   });
@@ -717,5 +740,57 @@ describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
     ).toEqual({
       content: 'Here is your private verification code: 1234',
     });
+  });
+
+  it('joins VC via Opcode 4/5, updates state via Opcode 6, speaks TTS, plays Readable streams, and emits audio', async () => {
+    const { Readable } = await import('node:stream');
+    mockServer = await createMockGatewayServer();
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.VoiceConnect, Scopes.VoiceStates],
+      baseUrl: mockServer.baseUrl,
+    });
+    await agent.login('nb_bot_secret_token');
+
+    const connection = await agent.voice.join('vc_stage4_1');
+    expect(connection.roomName).toBe('space-voice-vc_stage4_1');
+    expect(connection.token).toBe('lk_jwt_bot_token');
+    expect(connection.canSpeak).toBe(true);
+
+    const op4Join = mockServer.receivedFrames.find(
+      (f) => f.op === GatewayOpcode.VOICE_STATE_UPDATE && f.d?.channel_id === 'vc_stage4_1'
+    );
+    expect(op4Join).toBeTruthy();
+
+    const speakRes = await connection.speak('Hello, I am a Nebron bot.');
+    expect(speakRes.framesSent).toBeGreaterThan(0);
+    expect(speakRes.bytesSent).toBe(speakRes.framesSent * connection.frameSizeBytes);
+
+    const fakeMp3Stream = Readable.from([Buffer.alloc(2000, 7), Buffer.alloc(3000, 9)]);
+    const playRes = await connection.play(fakeMp3Stream);
+    expect(playRes.bytesPlayed).toBe(5000);
+    expect(playRes.framesSent).toBe(2);
+
+    connection.setState({ selfMute: true, selfDeaf: false });
+    await new Promise((r) => setTimeout(r, 30));
+    const op6Frame = mockServer.receivedFrames.find((f) => f.op === GatewayOpcode.VOICE_STATE_MODIFY);
+    expect(op6Frame).toEqual({
+      op: GatewayOpcode.VOICE_STATE_MODIFY,
+      d: { self_mute: true, self_deaf: false },
+    });
+
+    const receivedPcm: Buffer[] = [];
+    connection.on('audio', (pcm: Buffer) => {
+      receivedPcm.push(pcm);
+    });
+    connection.pushIncomingPCM(Buffer.from([1, 2, 3, 4]));
+    expect(receivedPcm).toHaveLength(1);
+
+    // When deafened, incoming audio is suppressed
+    connection.setDeafen(true);
+    connection.pushIncomingPCM(Buffer.from([5, 6, 7, 8]));
+    expect(receivedPcm).toHaveLength(1);
+
+    await connection.leave();
+    expect(connection.connected).toBe(false);
   });
 });
