@@ -21,6 +21,10 @@ export type RawActionType =
   | 'dropdown'
   | 'trigger'
   | 'form_submit'
+  | 'context_message'
+  | 'context_user'
+  | 'message_context'
+  | 'user_context'
   | 'button'
   | 'select'
   | 'command'
@@ -34,6 +38,8 @@ export interface RawGatewayAction {
   channelId?: string | null;
   conversationId?: string | null;
   messageId?: string | null;
+  targetMessageId?: string | null;
+  targetUserId?: string | null;
   userId: string;
   type: RawActionType;
   data?: {
@@ -42,6 +48,9 @@ export interface RawGatewayAction {
     values?: string[];
     triggerName?: string | null;
     commandName?: string | null;
+    targetMessageId?: string | null;
+    targetUserId?: string | null;
+    targetType?: 'message' | 'user' | null;
     options?: Record<string, unknown>;
     fields?: Record<string, unknown>;
     parentInteractionId?: string | null;
@@ -65,6 +74,8 @@ export class Action {
   public readonly channelId: string;
   public readonly conversationId: string;
   public readonly messageId: string | null;
+  public readonly targetMessageId: string | null;
+  public readonly targetUserId: string | null;
   public readonly userId: string;
   public readonly type: RawActionType;
   public readonly clickableId: string | null;
@@ -89,7 +100,9 @@ export class Action {
     this.guildId = this.spaceId;
     this.channelId = raw.channelId ?? raw.conversationId ?? '';
     this.conversationId = raw.conversationId ?? this.channelId;
-    this.messageId = raw.messageId ?? null;
+    this.messageId = raw.messageId ?? raw.targetMessageId ?? raw.data?.targetMessageId ?? null;
+    this.targetMessageId = raw.targetMessageId ?? raw.data?.targetMessageId ?? raw.messageId ?? null;
+    this.targetUserId = raw.targetUserId ?? raw.data?.targetUserId ?? null;
     this.userId = raw.userId;
     this.type = raw.type;
     const resolvedId = raw.data?.id ?? raw.data?.customId ?? null;
@@ -126,6 +139,18 @@ export class Action {
 
   isFormSubmit(): boolean {
     return this.type === 'form_submit' || this.type === 'modal_submit';
+  }
+
+  isMessageContext(): boolean {
+    return this.type === 'context_message' || this.type === 'message_context';
+  }
+
+  isUserContext(): boolean {
+    return this.type === 'context_user' || this.type === 'user_context';
+  }
+
+  isContextMenu(): boolean {
+    return this.isMessageContext() || this.isUserContext();
   }
 
   /** @deprecated Use `isClickable` instead */

@@ -200,6 +200,36 @@ export class Message {
     );
   }
 
+  async react(emoji: string): Promise<void> {
+    const clean = emoji.trim();
+    if (!clean) {
+      throw new Error('Reaction emoji must not be empty');
+    }
+    await this.agent.rest.request(
+      'PUT',
+      `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}/reactions/${encodeURIComponent(clean)}`
+    );
+  }
+
+  async startThread(options: {
+    name: string;
+    autoArchive?: number;
+  }): Promise<Record<string, unknown>> {
+    const name = options.name.trim();
+    if (!name) {
+      throw new Error('Thread name must not be empty');
+    }
+    const res = await this.agent.rest.request<{ thread: Record<string, unknown> }>(
+      'POST',
+      `/channels/${encodeURIComponent(this.channelId)}/messages/${encodeURIComponent(this.id)}/threads`,
+      {
+        name,
+        ...(options.autoArchive !== undefined ? { autoArchive: options.autoArchive } : {}),
+      }
+    );
+    return res?.thread ?? res;
+  }
+
   /**
    * Wait for a single clickable or dropdown action matching `filter`.
    */

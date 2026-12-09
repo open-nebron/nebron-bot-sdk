@@ -17,6 +17,7 @@ interface TestServer {
   wss: WebSocketServer;
   server: http.Server;
   requests: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders; body: any }>;
+  receivedFrames: any[];
   getSocket: () => WebSocket | null;
   close: () => Promise<void>;
 }
@@ -42,6 +43,41 @@ async function createMockGatewayServer(): Promise<TestServer> {
         headers: req.headers,
         body: parsedBody,
       });
+
+      if (req.url?.includes('/reactions/')) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (req.url?.includes('/threads')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            thread: {
+              threadConversationId: 'thread_conv_99',
+              title: parsedBody?.name ?? 'New Thread',
+              autoArchiveMinutes: parsedBody?.autoArchive ?? 1440,
+            },
+          })
+        );
+        return;
+      }
+
+      if (req.url?.includes('/voice/join')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            token: 'lk_jwt_bot_token',
+            livekitUrl: 'ws://localhost:7880',
+            roomName: 'space-voice-ch_1',
+            channelId: 'voice_ch_1',
+            sampleRate: 48000,
+            channels: 2,
+          })
+        );
+        return;
+      }
 
       if (req.url?.includes('/messages')) {
         res.writeHead(201, {
@@ -88,6 +124,7 @@ async function createMockGatewayServer(): Promise<TestServer> {
     });
   });
 
+  const receivedFrames: any[] = [];
   const wss = new WebSocketServer({ server, path: '/gateway' });
   wss.on('connection', (ws, req) => {
     activeSocket = ws;
@@ -119,6 +156,7 @@ async function createMockGatewayServer(): Promise<TestServer> {
 
     ws.on('message', (raw) => {
       const parsed = JSON.parse(raw.toString());
+      receivedFrames.push(parsed);
       if (parsed.op === GatewayOpcode.HEARTBEAT) {
         ws.send(JSON.stringify({ op: GatewayOpcode.HEARTBEAT_ACK }));
       }
@@ -134,6 +172,7 @@ async function createMockGatewayServer(): Promise<TestServer> {
     wss,
     server,
     requests,
+    receivedFrames,
     getSocket: () => activeSocket,
     close: async () => {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -324,5 +363,78 @@ describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
 
     const dummyMsg = await agent.channels.send('conv_test_1', 'Waiting...');
     await expect(dummyMsg.awaitAction({ time: 50 })).rejects.toThrow(/within 50ms/);
+  });
+
+  it('supports named context menu actions, reactions, threads, op 3 presence, and PCM 48kHz voice streams', async () => {
+    mockServer = await createMockGatewayServer();
+    agent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.Actions, 'voice.connect'],
+      baseUrl: mockServer.baseUrl,
+    });
+
+    await agent.login('nb_bot_secret_token');
+
+    agent.setPresence({ status: 'online', activity: 'Watching the feed' });
+    await new Promise((r) => setTimeout(r, 30));
+    const presenceFrame = mockServer.receivedFrames.find(
+      (f) => f.op === GatewayOpcode.PRESENCE_UPDATE
+    );
+    expect(presenceFrame).toEqual({
+      op: GatewayOpcode.PRESENCE_UPDATE,
+      d: { status: 'online', activity: 'Watching the feed' },
+    });
+
+    const ctxHandled = new Promise<string | null>((resolve) => {
+      agent!.onAction('quote_message', async (action) => {
+        expect(action.isContextMenu()).toBe(true);
+        expect(action.targetMessageId).toBe('target_msg_55');
+        await action.reply({ content: 'Quoted!', ephemeral: true });
+        resolve(action.targetMessageId);
+      });
+    });
+
+    const sock = mockServer.getSocket()!;
+    sock.send(
+      JSON.stringify({
+        op: GatewayOpcode.DISPATCH,
+        t: 'ACTION_TRIGGERED',
+        s: 2,
+        d: {
+          interactionId: 'int_ctx_1',
+          token: 'nb_int_ctx_1',
+          botId: 'bot_123',
+          channelId: 'conv_test_1',
+          messageId: 'target_msg_55',
+          userId: 'user_42',
+          type: 'context_message',
+          data: {
+            triggerName: 'quote_message',
+            targetMessageId: 'target_msg_55',
+          },
+        },
+      })
+    );
+    expect(await ctxHandled).toBe('target_msg_55');
+
+    const sentMsg = await agent.channels.send('conv_test_1', 'React and thread here');
+    await sentMsg.react('+1');
+    const reactReq = mockServer.requests.find((r) => r.url.includes('/reactions/'));
+    expect(reactReq?.method).toBe('PUT');
+    expect(reactReq?.url).toBe('/channels/conv_test_1/messages/msg_bot_reply_99/reactions/%2B1');
+
+    const thread = await sentMsg.startThread({ name: 'New Thread', autoArchive: 1440 });
+    expect(thread.title).toBe('New Thread');
+    const threadReq = mockServer.requests.find((r) => r.url.includes('/threads'));
+    expect(threadReq?.body).toEqual({ name: 'New Thread', autoArchive: 1440 });
+
+    const voiceStream = await agent.voice.join('voice_ch_1');
+    expect(voiceStream.sampleRate).toBe(48000);
+    expect(voiceStream.channels).toBe(2);
+    expect(voiceStream.token).toBe('lk_jwt_bot_token');
+    const pcmChunk = Buffer.alloc(3840, 1);
+    voiceStream.writePCM(pcmChunk);
+    expect(voiceStream.bytesSent).toBe(3840);
+    await voiceStream.leave();
+    expect(voiceStream.connected).toBe(false);
   });
 });

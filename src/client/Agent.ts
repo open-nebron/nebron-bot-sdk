@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { GatewayOpcode, resolveScopesBitmask, type ScopeResolvable } from '../intents.js';
+import { GatewayOpcode, resolveScopesBitmask, Scopes, type ScopeResolvable } from '../intents.js';
 import { RestClient } from '../rest/RestClient.js';
 import { Action, type RawGatewayAction } from '../structures/Action.js';
 import {
@@ -9,6 +9,7 @@ import {
   type MessageReplyInput,
   type RawGatewayMessage,
 } from '../structures/Message.js';
+import { VoiceAudioStream, type VoiceJoinResponse } from '../voice/VoiceAudioStream.js';
 
 export interface BotUserProfile {
   id: string;
@@ -35,11 +36,21 @@ export interface TriggerOptionDefinition {
   required?: boolean;
 }
 
+export type TriggerType = 'slash' | 'message_context' | 'user_context';
+
 export interface TriggerDefinition {
   name: string;
   description: string;
+  type?: TriggerType;
   options?: TriggerOptionDefinition[];
   defaultMemberPermissions?: string | number;
+}
+
+export type PresenceStatus = 'online' | 'idle' | 'dnd';
+
+export interface AgentPresenceOptions {
+  status: PresenceStatus;
+  activity?: string | null;
 }
 
 /** @deprecated Use `TriggerDefinition` instead */
@@ -111,9 +122,23 @@ export class Agent extends EventEmitter {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private seq = 0;
   private destroyed = false;
+  private currentPresence: AgentPresenceOptions | null = null;
 
   public user: BotUserProfile | null = null;
   public spaces: Array<{ id: string; permissions: string; installedBy: string }> = [];
+
+  public readonly voice = {
+    join: async (channelId: string): Promise<VoiceAudioStream> => {
+      if ((this.scopesBitmask & Scopes.VoiceConnect) !== Scopes.VoiceConnect) {
+        throw new Error('voice.connect scope (Scopes.VoiceConnect) is required to join voice channels');
+      }
+      const res = await this.rest.request<VoiceJoinResponse>(
+        'POST',
+        `/channels/${encodeURIComponent(channelId)}/voice/join`
+      );
+      return new VoiceAudioStream(this, { ...res, channelId });
+    },
+  };
 
   public readonly channels = {
     send: async (channelId: string, input: MessageReplyInput): Promise<Message> => {
@@ -218,10 +243,46 @@ export class Agent extends EventEmitter {
     });
   }
 
-  public onAction(listener: (action: Action) => void | Promise<void>): this {
+  public onAction(listener: (action: Action) => void | Promise<void>): this;
+  public onAction(
+    actionName: string,
+    listener: (action: Action) => void | Promise<void>
+  ): this;
+  public onAction(
+    nameOrListener: string | ((action: Action) => void | Promise<void>),
+    maybeListener?: (action: Action) => void | Promise<void>
+  ): this {
+    if (typeof nameOrListener === 'function') {
+      return this.on('onAction', (action) => {
+        void Promise.resolve(nameOrListener(action)).catch((err) => this.emit('error', err));
+      });
+    }
+    const targetName = nameOrListener.trim().toLowerCase();
+    const handler = maybeListener!;
     return this.on('onAction', (action) => {
-      void Promise.resolve(listener(action)).catch((err) => this.emit('error', err));
+      const actualName = (action.triggerName ?? action.commandName ?? action.customId ?? '')
+        .trim()
+        .toLowerCase();
+      if (actualName === targetName) {
+        void Promise.resolve(handler(action)).catch((err) => this.emit('error', err));
+      }
     });
+  }
+
+  public setPresence(presence: AgentPresenceOptions): void {
+    const payload: AgentPresenceOptions = {
+      status: presence.status,
+      activity: presence.activity ?? null,
+    };
+    this.currentPresence = payload;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          op: GatewayOpcode.PRESENCE_UPDATE,
+          d: payload,
+        })
+      );
+    }
   }
 
   public onMemberJoin(listener: (payload: AgentMemberPayload) => void | Promise<void>): this {
@@ -346,6 +407,14 @@ export class Agent extends EventEmitter {
       case 'READY': {
         this.user = data?.bot ?? null;
         this.spaces = Array.isArray(data?.spaces) ? data.spaces : [];
+        if (this.currentPresence && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(
+            JSON.stringify({
+              op: GatewayOpcode.PRESENCE_UPDATE,
+              d: this.currentPresence,
+            })
+          );
+        }
         this.emit('ready', data as ReadyEventPayload, this);
         break;
       }
@@ -376,7 +445,8 @@ export class Agent extends EventEmitter {
         this.emit('guildMemberRemove', data);
         break;
       }
-      case 'INTERACTION_CREATE': {
+      case 'INTERACTION_CREATE':
+      case 'ACTION_TRIGGERED': {
         const action = new Action(this, data as RawGatewayAction);
         this.emit('onAction', action);
         this.emit('interactionCreate', action);
