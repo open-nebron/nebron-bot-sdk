@@ -18,6 +18,7 @@ export const Scopes = {
   Reactions: 1 << 5,
   Actions: 1 << 6,
   VoiceConnect: 1 << 7,
+  VoiceStates: 1 << 8,
 } as const;
 
 const STRING_SCOPE_MAP: Record<string, number> = {
@@ -35,6 +36,8 @@ const STRING_SCOPE_MAP: Record<string, number> = {
   'voice.connect': Scopes.VoiceConnect,
   voice_connect: Scopes.VoiceConnect,
   voice: Scopes.VoiceConnect,
+  'voice.states': Scopes.VoiceStates,
+  voice_states: Scopes.VoiceStates,
 };
 
 /** @deprecated Use `Scopes` instead */
@@ -47,6 +50,7 @@ export const GatewayIntentBits = {
   GuildMessageReactions: Scopes.Reactions,
   Interactions: Scopes.Actions,
   VoiceConnect: Scopes.VoiceConnect,
+  GuildVoiceStates: Scopes.VoiceStates,
 } as const;
 
 /** @deprecated Use `Scopes` instead */

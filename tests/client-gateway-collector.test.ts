@@ -437,4 +437,149 @@ describe('nebron-bot-sdk Agent, Gateway Events, Collectors & Actions', () => {
     await voiceStream.leave();
     expect(voiceStream.connected).toBe(false);
   });
+
+  it('emits full Stage ACT-1 lifecycle events via agent.on(...)', async () => {
+    mockServer = await createMockGatewayServer();
+    agent = new Agent({
+      scopes: [
+        Scopes.Spaces,
+        Scopes.Members,
+        Scopes.Messages,
+        Scopes.Reactions,
+        Scopes.VoiceStates,
+      ],
+      baseUrl: mockServer.baseUrl,
+    });
+
+    const seen: Record<string, any> = {};
+    agent.on('memberJoin', (m) => {
+      seen.memberJoin = m;
+    });
+    agent.on('memberLeave', (m) => {
+      seen.memberLeave = m;
+    });
+    agent.on('memberUpdate', (m) => {
+      seen.memberUpdate = m;
+    });
+    agent.on('memberBan', (b) => {
+      seen.memberBan = b;
+    });
+    agent.on('memberTimeout', (t) => {
+      seen.memberTimeout = t;
+    });
+    agent.on('messageUpdate', (m) => {
+      seen.messageUpdate = m.content;
+    });
+    agent.on('messageDelete', (m) => {
+      seen.messageDelete = m;
+    });
+    agent.on('reactionAdd', (reaction, user) => {
+      seen.reactionAdd = { reaction, user };
+    });
+    agent.on('reactionRemove', (reaction, user) => {
+      seen.reactionRemove = { reaction, user };
+    });
+    agent.on('voiceStateUpdate', (oldState, newState) => {
+      seen.voiceStateUpdate = { oldState, newState };
+    });
+    agent.on('channelCreate', (ch) => {
+      seen.channelCreate = ch;
+    });
+    agent.on('channelDelete', (ch) => {
+      seen.channelDelete = ch;
+    });
+
+    await agent.login('nb_bot_secret_token');
+    const sock = mockServer.getSocket()!;
+
+    const frames = [
+      { t: 'GUILD_MEMBER_ADD', d: { spaceId: 'sp_1', guildId: 'sp_1', userId: 'u_1' } },
+      { t: 'GUILD_MEMBER_REMOVE', d: { spaceId: 'sp_1', guildId: 'sp_1', userId: 'u_2' } },
+      {
+        t: 'GUILD_MEMBER_UPDATE',
+        d: { spaceId: 'sp_1', guildId: 'sp_1', userId: 'u_1', nickname: 'Captain' },
+      },
+      {
+        t: 'GUILD_MEMBER_BAN',
+        d: { spaceId: 'sp_1', guildId: 'sp_1', userId: 'u_3', reason: 'Spam' },
+      },
+      {
+        t: 'GUILD_MEMBER_TIMEOUT',
+        d: {
+          spaceId: 'sp_1',
+          guildId: 'sp_1',
+          userId: 'u_4',
+          timeoutUntil: '2026-12-10T00:00:00.000Z',
+        },
+      },
+      {
+        t: 'MESSAGE_UPDATE',
+        d: { id: 'm_1', channelId: 'ch_1', content: 'Edited text' },
+      },
+      { t: 'MESSAGE_DELETE', d: { id: 'm_1', messageId: 'm_1', channelId: 'ch_1', spaceId: 'sp_1' } },
+      {
+        t: 'MESSAGE_REACTION_ADD',
+        d: {
+          id: 'm_2',
+          messageId: 'm_2',
+          channelId: 'ch_1',
+          conversationId: 'ch_1',
+          spaceId: 'sp_1',
+          guildId: 'sp_1',
+          userId: 'u_1',
+          emoji: '+1',
+        },
+      },
+      {
+        t: 'MESSAGE_REACTION_REMOVE',
+        d: {
+          id: 'm_2',
+          messageId: 'm_2',
+          channelId: 'ch_1',
+          conversationId: 'ch_1',
+          spaceId: 'sp_1',
+          guildId: 'sp_1',
+          userId: 'u_1',
+          emoji: '+1',
+        },
+      },
+      {
+        t: 'VOICE_STATE_UPDATE',
+        d: {
+          oldState: null,
+          newState: {
+            spaceId: 'sp_1',
+            guildId: 'sp_1',
+            channelId: 'vc_1',
+            userId: 'u_1',
+            muted: false,
+            deafened: false,
+          },
+        },
+      },
+      { t: 'CHANNEL_CREATE', d: { id: 'ch_new', channelId: 'ch_new', spaceId: 'sp_1', guildId: 'sp_1', name: 'general-2', kind: 'text' } },
+      { t: 'CHANNEL_DELETE', d: { id: 'ch_new', channelId: 'ch_new', spaceId: 'sp_1', guildId: 'sp_1' } },
+    ];
+
+    frames.forEach((f, idx) => {
+      sock.send(JSON.stringify({ op: GatewayOpcode.DISPATCH, s: idx + 2, t: f.t, d: f.d }));
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(seen.memberJoin.userId).toBe('u_1');
+    expect(seen.memberLeave.userId).toBe('u_2');
+    expect(seen.memberUpdate.nickname).toBe('Captain');
+    expect(seen.memberBan.reason).toBe('Spam');
+    expect(seen.memberTimeout.timeoutUntil).toBe('2026-12-10T00:00:00.000Z');
+    expect(seen.messageUpdate).toBe('Edited text');
+    expect(seen.messageDelete.messageId).toBe('m_1');
+    expect(seen.reactionAdd.reaction.emoji).toBe('+1');
+    expect(seen.reactionAdd.user.userId).toBe('u_1');
+    expect(seen.reactionRemove.reaction.emoji).toBe('+1');
+    expect(seen.voiceStateUpdate.oldState).toBeNull();
+    expect(seen.voiceStateUpdate.newState.channelId).toBe('vc_1');
+    expect(seen.channelCreate.name).toBe('general-2');
+    expect(seen.channelDelete.channelId).toBe('ch_new');
+  });
 });

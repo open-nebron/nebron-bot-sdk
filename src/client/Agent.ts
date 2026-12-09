@@ -75,6 +75,26 @@ export interface AgentMemberPayload {
   spaceId: string;
   userId: string;
   actorId?: string | null;
+  at?: string;
+}
+
+export interface AgentMemberUpdatePayload extends AgentMemberPayload {
+  roles?: string[] | null;
+  nickname?: string | null;
+  timeoutUntil?: string | null;
+}
+
+export interface AgentMemberBanPayload {
+  guildId: string;
+  spaceId: string;
+  userId: string;
+  bannedBy?: string | null;
+  reason?: string | null;
+  at?: string;
+}
+
+export interface AgentMemberTimeoutPayload extends AgentMemberPayload {
+  timeoutUntil: string | null;
 }
 
 export interface AgentMessageDeletePayload {
@@ -84,14 +104,80 @@ export interface AgentMessageDeletePayload {
   spaceId: string | null;
 }
 
+export interface AgentReactionPayload {
+  id: string;
+  messageId: string;
+  channelId: string;
+  conversationId: string;
+  spaceId: string | null;
+  guildId: string | null;
+  userId: string;
+  emoji: string;
+  encrypted?: boolean;
+  metadataOnly?: boolean;
+  at?: string;
+}
+
+export interface AgentReactionUser {
+  id: string;
+  userId: string;
+}
+
+export interface AgentVoiceState {
+  spaceId: string;
+  guildId: string;
+  channelId: string | null;
+  leftChannelId?: string;
+  userId: string;
+  action?: string;
+  muted: boolean;
+  deafened: boolean;
+  serverMuted?: boolean;
+  serverDeafened?: boolean;
+  video?: boolean;
+  speaking?: boolean;
+  at?: string;
+}
+
+export interface AgentChannelPayload {
+  id: string;
+  channelId: string;
+  spaceId: string;
+  guildId: string;
+  kind?: string;
+  name?: string | null;
+  deletedBy?: string | null;
+  at?: string;
+}
+
 export interface AgentEvents {
   ready: [payload: ReadyEventPayload, agent: Agent];
   onMessage: [message: Message];
+  message: [message: Message];
   onMessageUpdate: [message: Message];
   onMessageDelete: [payload: AgentMessageDeletePayload];
+  onReactionAdd: [reaction: AgentReactionPayload, user: AgentReactionUser];
+  reactionAdd: [reaction: AgentReactionPayload, user: AgentReactionUser];
+  onReactionRemove: [reaction: AgentReactionPayload, user: AgentReactionUser];
+  reactionRemove: [reaction: AgentReactionPayload, user: AgentReactionUser];
   onMemberJoin: [payload: AgentMemberPayload];
+  memberJoin: [payload: AgentMemberPayload];
   onMemberLeave: [payload: AgentMemberPayload];
+  memberLeave: [payload: AgentMemberPayload];
+  onMemberUpdate: [payload: AgentMemberUpdatePayload];
+  memberUpdate: [payload: AgentMemberUpdatePayload];
+  onMemberBan: [payload: AgentMemberBanPayload];
+  memberBan: [payload: AgentMemberBanPayload];
+  onMemberTimeout: [payload: AgentMemberTimeoutPayload];
+  memberTimeout: [payload: AgentMemberTimeoutPayload];
+  onVoiceStateUpdate: [oldState: AgentVoiceState | null, newState: AgentVoiceState];
+  voiceStateUpdate: [oldState: AgentVoiceState | null, newState: AgentVoiceState];
+  onChannelCreate: [payload: AgentChannelPayload];
+  channelCreate: [payload: AgentChannelPayload];
+  onChannelDelete: [payload: AgentChannelPayload];
+  channelDelete: [payload: AgentChannelPayload];
   onAction: [action: Action];
+  action: [action: Action];
   // Legacy compatibility events
   messageCreate: [message: Message];
   messageUpdate: [message: Message];
@@ -297,6 +383,68 @@ export class Agent extends EventEmitter {
     });
   }
 
+  public onMemberUpdate(
+    listener: (payload: AgentMemberUpdatePayload) => void | Promise<void>
+  ): this {
+    return this.on('onMemberUpdate', (payload) => {
+      void Promise.resolve(listener(payload)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onMemberBan(listener: (payload: AgentMemberBanPayload) => void | Promise<void>): this {
+    return this.on('onMemberBan', (payload) => {
+      void Promise.resolve(listener(payload)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onMemberTimeout(
+    listener: (payload: AgentMemberTimeoutPayload) => void | Promise<void>
+  ): this {
+    return this.on('onMemberTimeout', (payload) => {
+      void Promise.resolve(listener(payload)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onReactionAdd(
+    listener: (reaction: AgentReactionPayload, user: AgentReactionUser) => void | Promise<void>
+  ): this {
+    return this.on('onReactionAdd', (reaction, user) => {
+      void Promise.resolve(listener(reaction, user)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onReactionRemove(
+    listener: (reaction: AgentReactionPayload, user: AgentReactionUser) => void | Promise<void>
+  ): this {
+    return this.on('onReactionRemove', (reaction, user) => {
+      void Promise.resolve(listener(reaction, user)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onVoiceStateUpdate(
+    listener: (oldState: AgentVoiceState | null, newState: AgentVoiceState) => void | Promise<void>
+  ): this {
+    return this.on('onVoiceStateUpdate', (oldState, newState) => {
+      void Promise.resolve(listener(oldState, newState)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onChannelCreate(
+    listener: (channel: AgentChannelPayload) => void | Promise<void>
+  ): this {
+    return this.on('onChannelCreate', (channel) => {
+      void Promise.resolve(listener(channel)).catch((err) => this.emit('error', err));
+    });
+  }
+
+  public onChannelDelete(
+    listener: (channel: AgentChannelPayload) => void | Promise<void>
+  ): this {
+    return this.on('onChannelDelete', (channel) => {
+      void Promise.resolve(listener(channel)).catch((err) => this.emit('error', err));
+    });
+  }
+
   public async login(token: string): Promise<string> {
     if (!token || !token.trim()) {
       throw new Error('Bot token must be provided to agent.login()');
@@ -421,6 +569,7 @@ export class Agent extends EventEmitter {
       case 'MESSAGE_CREATE': {
         const msg = new Message(this, data as RawGatewayMessage);
         this.emit('onMessage', msg);
+        this.emit('message', msg);
         this.emit('messageCreate', msg);
         break;
       }
@@ -435,20 +584,75 @@ export class Agent extends EventEmitter {
         this.emit('messageDelete', data);
         break;
       }
+      case 'MESSAGE_REACTION_ADD': {
+        const reaction = data as AgentReactionPayload;
+        const user: AgentReactionUser = {
+          id: reaction.userId,
+          userId: reaction.userId,
+        };
+        this.emit('onReactionAdd', reaction, user);
+        this.emit('reactionAdd', reaction, user);
+        break;
+      }
+      case 'MESSAGE_REACTION_REMOVE': {
+        const reaction = data as AgentReactionPayload;
+        const user: AgentReactionUser = {
+          id: reaction.userId,
+          userId: reaction.userId,
+        };
+        this.emit('onReactionRemove', reaction, user);
+        this.emit('reactionRemove', reaction, user);
+        break;
+      }
       case 'GUILD_MEMBER_ADD': {
         this.emit('onMemberJoin', data);
+        this.emit('memberJoin', data);
         this.emit('guildMemberAdd', data);
         break;
       }
       case 'GUILD_MEMBER_REMOVE': {
         this.emit('onMemberLeave', data);
+        this.emit('memberLeave', data);
         this.emit('guildMemberRemove', data);
+        break;
+      }
+      case 'GUILD_MEMBER_UPDATE': {
+        this.emit('onMemberUpdate', data);
+        this.emit('memberUpdate', data);
+        break;
+      }
+      case 'GUILD_MEMBER_BAN': {
+        this.emit('onMemberBan', data);
+        this.emit('memberBan', data);
+        break;
+      }
+      case 'GUILD_MEMBER_TIMEOUT': {
+        this.emit('onMemberTimeout', data);
+        this.emit('memberTimeout', data);
+        break;
+      }
+      case 'VOICE_STATE_UPDATE': {
+        const oldState = (data?.oldState ?? null) as AgentVoiceState | null;
+        const newState = (data?.newState ?? data) as AgentVoiceState;
+        this.emit('onVoiceStateUpdate', oldState, newState);
+        this.emit('voiceStateUpdate', oldState, newState);
+        break;
+      }
+      case 'CHANNEL_CREATE': {
+        this.emit('onChannelCreate', data);
+        this.emit('channelCreate', data);
+        break;
+      }
+      case 'CHANNEL_DELETE': {
+        this.emit('onChannelDelete', data);
+        this.emit('channelDelete', data);
         break;
       }
       case 'INTERACTION_CREATE':
       case 'ACTION_TRIGGERED': {
         const action = new Action(this, data as RawGatewayAction);
         this.emit('onAction', action);
+        this.emit('action', action);
         this.emit('interactionCreate', action);
         break;
       }
