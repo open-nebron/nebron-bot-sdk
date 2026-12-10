@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
 import { GatewayOpcode, resolveScopesBitmask, Scopes, type ScopeResolvable } from '../intents.js';
 import { RestClient } from '../rest/RestClient.js';
+import { ShardManager } from './ShardManager.js';
 import {
   Action,
   AutocompleteInteraction,
@@ -93,7 +96,16 @@ export interface AgentOptions {
   gatewayUrl?: string;
   shard?: number;
   totalShards?: number;
+  shards?: 'auto' | number;
   autoReconnect?: boolean;
+  localesDir?: string;
+  locales?: Record<string, Record<string, unknown>>;
+}
+
+export interface TranslateOptions {
+  locale?: string | null;
+  fallback?: string;
+  vars?: Record<string, string | number>;
 }
 
 /** @deprecated Use `AgentOptions` instead */
@@ -253,7 +265,10 @@ export class Agent extends EventEmitter {
   private readonly gatewayBaseUrl: string;
   private readonly shard: number;
   private readonly totalShards: number;
+  private readonly shardsOption?: 'auto' | number;
   private readonly autoReconnect: boolean;
+  private readonly localeBundles = new Map<string, Record<string, unknown>>();
+  public shardManager: ShardManager | null = null;
 
   private token = '';
   private ws: WebSocket | null = null;
@@ -527,8 +542,85 @@ export class Agent extends EventEmitter {
     ).replace(/\/+$/, '');
     this.shard = options.shard ?? 0;
     this.totalShards = options.totalShards ?? 1;
+    this.shardsOption = options.shards;
     this.autoReconnect = options.autoReconnect ?? false;
     this.rest = new RestClient(this.baseUrl);
+    if (options.locales) {
+      this.loadLocales(options.locales);
+    }
+    if (options.localesDir) {
+      this.loadLocales(options.localesDir);
+    }
+  }
+
+  public loadLocales(dirOrMap: string | Record<string, Record<string, unknown>>): this {
+    if (typeof dirOrMap === 'string') {
+      const resolved = path.resolve(dirOrMap);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        for (const entry of fs.readdirSync(resolved)) {
+          if (!entry.endsWith('.json')) continue;
+          const localeName = entry.slice(0, -5);
+          const raw = fs.readFileSync(path.join(resolved, entry), 'utf8');
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          this.localeBundles.set(localeName, {
+            ...(this.localeBundles.get(localeName) ?? {}),
+            ...parsed,
+          });
+        }
+      }
+      return this;
+    }
+
+    for (const [localeName, bundle] of Object.entries(dirOrMap)) {
+      this.localeBundles.set(localeName, {
+        ...(this.localeBundles.get(localeName) ?? {}),
+        ...bundle,
+      });
+    }
+    return this;
+  }
+
+  private lookupLocaleKey(locale: string, key: string): string | null {
+    const bundle = this.localeBundles.get(locale);
+    if (!bundle) return null;
+    if (typeof bundle[key] === 'string') return bundle[key] as string;
+    const parts = key.split('.');
+    let cursor: unknown = bundle;
+    for (const part of parts) {
+      if (cursor && typeof cursor === 'object' && part in (cursor as Record<string, unknown>)) {
+        cursor = (cursor as Record<string, unknown>)[part];
+      } else {
+        cursor = undefined;
+        break;
+      }
+    }
+    return typeof cursor === 'string' ? cursor : null;
+  }
+
+  public t(key: string, options: TranslateOptions = {}): string {
+    const fallback = options.fallback ?? 'en-US';
+    const candidates: string[] = [];
+    if (options.locale) {
+      candidates.push(options.locale);
+      const base = options.locale.split('-')[0];
+      if (base && base !== options.locale) candidates.push(base);
+    }
+    candidates.push(fallback);
+    const fallbackBase = fallback.split('-')[0];
+    if (fallbackBase && fallbackBase !== fallback) candidates.push(fallbackBase);
+
+    let template: string | null = null;
+    for (const loc of candidates) {
+      template = this.lookupLocaleKey(loc, key);
+      if (template !== null) break;
+    }
+    if (template === null) return key;
+
+    if (!options.vars) return template;
+    return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, varName: string) => {
+      const val = options.vars?.[varName];
+      return val !== undefined ? String(val) : `{{${varName}}}`;
+    });
   }
 
   /** @deprecated Use `agent.scopesBitmask` instead */
@@ -699,6 +791,26 @@ export class Agent extends EventEmitter {
     this.destroyed = false;
     this.token = token.trim();
     this.rest.setToken(this.token);
+
+    if (
+      this.shardsOption === 'auto' ||
+      (typeof this.shardsOption === 'number' && this.shardsOption > 1)
+    ) {
+      this.shardManager = new ShardManager(
+        {
+          scopes: this.scopesBitmask,
+          baseUrl: this.baseUrl,
+          gatewayUrl: this.gatewayBaseUrl,
+          autoReconnect: this.autoReconnect,
+          shards: this.shardsOption,
+          token: this.token,
+        },
+        (opts) => new Agent(opts),
+        this
+      );
+      await this.shardManager.spawn(this.shardsOption);
+      return this.token;
+    }
 
     return this.connectGateway();
   }
@@ -957,6 +1069,10 @@ export class Agent extends EventEmitter {
   public destroy(): void {
     this.destroyed = true;
     this.stopHeartbeat();
+    if (this.shardManager) {
+      this.shardManager.destroy();
+      this.shardManager = null;
+    }
     if (this.ws) {
       try {
         this.ws.close(1000, 'Agent shutdown');

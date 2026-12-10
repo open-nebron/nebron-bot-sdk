@@ -7,4 +7,5 @@ export * from './structures/User.js';
 export * from './structures/Action.js';
 export * from './voice/VoiceAudioStream.js';
 export * from './client/Agent.js';
+export * from './client/ShardManager.js';
 export * from './testing/MockAgent.js';
