@@ -1,5 +1,43 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { PassThrough, type Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import type { Agent } from '../client/Agent.js';
+
+export interface VoiceParticipantInfo {
+  id: string;
+  name: string;
+}
+
+export class RemoteAudioTrackHandle {
+  public readonly id: string;
+  public readonly participantId: string;
+  public readonly participantName: string;
+  private readonly stream: PassThrough;
+
+  constructor(params: {
+    id: string;
+    participantId: string;
+    participantName: string;
+    stream: PassThrough;
+  }) {
+    this.id = params.id;
+    this.participantId = params.participantId;
+    this.participantName = params.participantName;
+    this.stream = params.stream;
+  }
+
+  public attachAudioStream(): Readable {
+    return this.stream;
+  }
+
+  public close(): void {
+    if (!this.stream.writableEnded) {
+      this.stream.end();
+    }
+  }
+}
 
 export interface VoiceJoinResponse {
   token: string;
@@ -84,6 +122,8 @@ export class VoiceAudioStream extends EventEmitter {
 
   private readonly incomingQueue: Buffer[] = [];
   private readonly outgoingQueue: Buffer[] = [];
+  private readonly trackStreams = new Map<string, PassThrough>();
+  private audioWorker: Worker | null = null;
   private livekitRoom: { disconnect: () => Promise<void> } | null = null;
   private livekitAudioSource: {
     captureFrame: (frame: any) => Promise<void>;
@@ -130,10 +170,17 @@ export class VoiceAudioStream extends EventEmitter {
     const room = new Room();
     activeLiveKitConnections += 1;
 
-    room.on(RoomEvent.TrackSubscribed, (track: any) => {
+    room.on(RoomEvent.TrackSubscribed, (track: any, _publication: any, participant: any) => {
       if (track?.kind !== TrackKind.KIND_AUDIO || this.selfDeaf) {
         return;
       }
+      const trackId = String(track?.sid ?? `track_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      const user: VoiceParticipantInfo = {
+        id: String(participant?.identity ?? 'unknown'),
+        name: String(participant?.name ?? participant?.identity ?? 'Unknown User'),
+      };
+      this.openRemoteAudioTrack(trackId, user);
+
       const stream = new AudioStream(track, this.sampleRate, this.channels);
       void (async () => {
         try {
@@ -144,7 +191,7 @@ export class VoiceAudioStream extends EventEmitter {
               frame.data.byteOffset,
               frame.data.byteLength
             );
-            this.pushIncomingPCM(pcm);
+            this.offloadIncomingAudio(trackId, pcm);
           }
         } catch {
           // Stream closed or unsubscribed
@@ -325,6 +372,66 @@ export class VoiceAudioStream extends EventEmitter {
     return { bytesPlayed, framesSent };
   }
 
+  private ensureAudioWorker(): Worker {
+    if (this.audioWorker) return this.audioWorker;
+    const localJs = new URL('./audioWorker.js', import.meta.url);
+    const distJs = new URL('../../dist/voice/audioWorker.js', import.meta.url);
+    const workerUrl = fs.existsSync(fileURLToPath(localJs)) ? localJs : distJs;
+    const worker = new Worker(workerUrl);
+    worker.on('message', (msg: { type?: string; trackId?: string; samples?: ArrayBuffer }) => {
+      if (!msg || msg.type !== 'processed' || !msg.samples || !this.connected || this.selfDeaf) {
+        return;
+      }
+      const pcm = Buffer.from(msg.samples);
+      const trackStream = msg.trackId ? this.trackStreams.get(msg.trackId) : undefined;
+      if (trackStream && !trackStream.writableEnded) {
+        trackStream.write(pcm);
+      }
+      this.pushIncomingPCM(pcm);
+    });
+    worker.unref();
+    this.audioWorker = worker;
+    return worker;
+  }
+
+  /**
+   * Registers an inbound remote audio track and emits `audioTrack` with a Readable stream handle.
+   */
+  public openRemoteAudioTrack(trackId: string, user: VoiceParticipantInfo): RemoteAudioTrackHandle {
+    let stream = this.trackStreams.get(trackId);
+    if (!stream) {
+      stream = new PassThrough();
+      this.trackStreams.set(trackId, stream);
+    }
+    const handle = new RemoteAudioTrackHandle({
+      id: trackId,
+      participantId: user.id,
+      participantName: user.name,
+      stream,
+    });
+    this.ensureAudioWorker();
+    this.emit('audioTrack', handle, user);
+    return handle;
+  }
+
+  /**
+   * Sends raw audio bytes to the dedicated Worker thread for off-main-thread processing.
+   */
+  public offloadIncomingAudio(trackId: string, pcmChunk: Buffer): void {
+    if (!this.connected || this.selfDeaf || pcmChunk.byteLength === 0) return;
+    const worker = this.ensureAudioWorker();
+    const copy = new Uint8Array(pcmChunk.byteLength);
+    copy.set(pcmChunk);
+    worker.postMessage(
+      {
+        type: 'process',
+        trackId,
+        samples: copy.buffer,
+      },
+      [copy.buffer]
+    );
+  }
+
   /**
    * Feed inbound decoded 48kHz PCM frames into this stream for subscribers.
    */
@@ -350,6 +457,15 @@ export class VoiceAudioStream extends EventEmitter {
   public async leave(): Promise<void> {
     if (!this.connected) return;
     this.connected = false;
+
+    if (this.audioWorker) {
+      await this.audioWorker.terminate().catch(() => {});
+      this.audioWorker = null;
+    }
+    for (const stream of this.trackStreams.values()) {
+      if (!stream.writableEnded) stream.end();
+    }
+    this.trackStreams.clear();
 
     if (this.livekitAudioSource) {
       await this.livekitAudioSource.close().catch(() => {});
