@@ -2,7 +2,12 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { GatewayOpcode, resolveScopesBitmask, Scopes, type ScopeResolvable } from '../intents.js';
 import { RestClient } from '../rest/RestClient.js';
-import { Action, type RawGatewayAction } from '../structures/Action.js';
+import {
+  Action,
+  AutocompleteInteraction,
+  type RawAutocompleteRequest,
+  type RawGatewayAction,
+} from '../structures/Action.js';
 import {
   Message,
   serializeMessageOptions,
@@ -32,11 +37,32 @@ export interface ReadyEventPayload {
   spaces: Array<{ id: string; permissions: string; installedBy: string }>;
 }
 
+export interface TriggerOptionChoice {
+  name: string;
+  value: string | number;
+}
+
 export interface TriggerOptionDefinition {
   name: string;
   description: string;
-  type: 'string' | 'integer' | 'boolean' | 'user' | 'channel';
+  type:
+    | 'USER'
+    | 'CHANNEL'
+    | 'ROLE'
+    | 'STRING'
+    | 'INTEGER'
+    | 'NUMBER'
+    | 'BOOLEAN'
+    | 'user'
+    | 'channel'
+    | 'role'
+    | 'string'
+    | 'integer'
+    | 'number'
+    | 'boolean';
   required?: boolean;
+  autocomplete?: boolean;
+  choices?: TriggerOptionChoice[];
 }
 
 export type TriggerType = 'slash' | 'message_context' | 'user_context';
@@ -202,6 +228,8 @@ export interface AgentEvents {
   threadUpdate: [payload: AgentThreadPayload];
   onAction: [action: Action];
   action: [action: Action];
+  commandExecute: [interaction: Action];
+  autocomplete: [interaction: AutocompleteInteraction];
   // Legacy compatibility events
   messageCreate: [message: Message];
   messageUpdate: [message: Message];
@@ -911,6 +939,14 @@ export class Agent extends EventEmitter {
         this.emit('onAction', action);
         this.emit('action', action);
         this.emit('interactionCreate', action);
+        if (action.isTrigger()) {
+          this.emit('commandExecute', action);
+        }
+        break;
+      }
+      case 'AUTOCOMPLETE_REQUEST': {
+        const ac = new AutocompleteInteraction(this, data as RawAutocompleteRequest);
+        this.emit('autocomplete', ac);
         break;
       }
       default:

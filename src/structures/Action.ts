@@ -28,7 +28,139 @@ export type RawActionType =
   | 'button'
   | 'select'
   | 'command'
+  | 'command_execute'
+  | 'COMMAND_EXECUTE'
   | 'modal_submit';
+
+export interface CommandOptionChoice {
+  name: string;
+  value: string | number;
+}
+
+export class CommandOptionsAccessor {
+  private readonly raw: Record<string, unknown>;
+  private readonly focusedValue: string;
+  [key: string]: unknown;
+
+  constructor(raw: Record<string, unknown> = {}, focusedValue: string = '') {
+    this.raw = raw;
+    this.focusedValue = focusedValue;
+    Object.assign(this, raw);
+  }
+
+  public getString(name: string): string | null {
+    const v = this.raw[name];
+    return typeof v === 'string' ? v : v !== undefined && v !== null ? String(v) : null;
+  }
+
+  public getInteger(name: string): number | null {
+    const v = this.raw[name];
+    if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+    if (typeof v === 'string' && v.trim()) {
+      const parsed = Number.parseInt(v, 10);
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    return null;
+  }
+
+  public getNumber(name: string): number | null {
+    const v = this.raw[name];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim()) {
+      const parsed = Number(v);
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    return null;
+  }
+
+  public getBoolean(name: string): boolean | null {
+    const v = this.raw[name];
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'string') {
+      if (v.toLowerCase() === 'true' || v === '1') return true;
+      if (v.toLowerCase() === 'false' || v === '0') return false;
+    }
+    return null;
+  }
+
+  public getUser(name: string): string | null {
+    const v = this.getString(name);
+    return v ? v.replace(/^@/, '') : null;
+  }
+
+  public getChannel(name: string): string | null {
+    const v = this.getString(name);
+    return v ? v.replace(/^#/, '') : null;
+  }
+
+  public getRole(name: string): string | null {
+    return this.getString(name);
+  }
+
+  public getFocused(): string {
+    return this.focusedValue;
+  }
+}
+
+export interface RawAutocompleteRequest {
+  interactionId: string;
+  token: string;
+  botId: string;
+  spaceId?: string | null;
+  channelId?: string | null;
+  conversationId?: string | null;
+  userId: string;
+  type: 'AUTOCOMPLETE_REQUEST';
+  data?: {
+    commandId?: string | null;
+    commandName?: string;
+    focused?: { name: string; value: string };
+    options?: Record<string, unknown>;
+  };
+}
+
+export class AutocompleteInteraction {
+  public readonly id: string;
+  public readonly token: string;
+  public readonly botId: string;
+  public readonly spaceId: string | null;
+  public readonly channelId: string;
+  public readonly userId: string;
+  public readonly commandId: string | null;
+  public readonly commandName: string;
+  public readonly focusedOption: string;
+  public readonly options: CommandOptionsAccessor;
+  public responded = false;
+
+  constructor(
+    public readonly agent: Agent,
+    raw: RawAutocompleteRequest
+  ) {
+    this.id = raw.interactionId;
+    this.token = raw.token;
+    this.botId = raw.botId;
+    this.spaceId = raw.spaceId ?? null;
+    this.channelId = raw.channelId ?? raw.conversationId ?? '';
+    this.userId = raw.userId;
+    this.commandId = raw.data?.commandId ?? null;
+    this.commandName = raw.data?.commandName ?? '';
+    this.focusedOption = raw.data?.focused?.name ?? '';
+    this.options = new CommandOptionsAccessor(
+      raw.data?.options ?? {},
+      raw.data?.focused?.value ?? ''
+    );
+  }
+
+  public async respond(choices: CommandOptionChoice[]): Promise<void> {
+    await this.agent.rest.request(
+      'POST',
+      `/interactions/${encodeURIComponent(this.id)}/${encodeURIComponent(this.token)}/autocomplete`,
+      { choices },
+      { requireBotAuth: false }
+    );
+    this.responded = true;
+  }
+}
 
 export interface RawGatewayAction {
   interactionId: string;
@@ -83,7 +215,7 @@ export class Action {
   public readonly values: string[];
   public readonly triggerName: string | null;
   public readonly commandName: string | null;
-  public readonly options: Record<string, unknown>;
+  public readonly options: CommandOptionsAccessor;
   public readonly fields: Record<string, unknown>;
   public replied = false;
 
@@ -112,7 +244,7 @@ export class Action {
     const resolvedTrigger = raw.data?.triggerName ?? raw.data?.commandName ?? null;
     this.triggerName = resolvedTrigger;
     this.commandName = resolvedTrigger;
-    this.options = raw.data?.options ?? {};
+    this.options = new CommandOptionsAccessor(raw.data?.options ?? {});
     this.fields = raw.data?.fields ?? {};
   }
 
@@ -134,7 +266,12 @@ export class Action {
   }
 
   isTrigger(): boolean {
-    return this.type === 'trigger' || this.type === 'command';
+    return (
+      this.type === 'trigger' ||
+      this.type === 'command' ||
+      this.type === 'command_execute' ||
+      this.type === 'COMMAND_EXECUTE'
+    );
   }
 
   isFormSubmit(): boolean {
