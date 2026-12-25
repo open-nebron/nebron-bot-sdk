@@ -535,7 +535,7 @@ export class Agent extends EventEmitter {
   constructor(options: AgentOptions = {}) {
     super();
     this.scopesBitmask = resolveScopesBitmask(options.scopes ?? options.intents ?? 0);
-    this.baseUrl = (options.baseUrl ?? 'http://localhost:4009').replace(/\/+$/, '');
+    this.baseUrl = (options.baseUrl ?? 'https://bot.nebron.live').replace(/\/+$/, '');
     this.gatewayBaseUrl = (
       options.gatewayUrl ??
       this.baseUrl.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')

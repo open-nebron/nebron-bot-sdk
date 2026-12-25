@@ -23,7 +23,7 @@ export class RestClient {
   private token = '';
   public lastRateLimit: RateLimitInfo | null = null;
 
-  constructor(baseUrl: string = 'http://localhost:4009') {
+  constructor(baseUrl: string = 'https://bot.nebron.live') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
   }
 

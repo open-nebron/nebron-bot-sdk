@@ -1,6 +1,6 @@
 {
   "name": "nebron-bot-sdk",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official TypeScript Discord.js-style SDK for building Nebron Bots and Interactive Apps",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
