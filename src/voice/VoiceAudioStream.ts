@@ -227,9 +227,8 @@ export class VoiceAudioStream extends EventEmitter {
         // ignore cleanup error
       }
       activeLiveKitConnections = Math.max(0, activeLiveKitConnections - 1);
-      if (activeLiveKitConnections === 0 && this.livekitDisposeFn) {
-        await this.livekitDisposeFn().catch(() => {});
-      }
+      // Do not call global LiveKit dispose() here: it permanently shuts down the
+      // Rust FFI server for this process and breaks subsequent voice joins.
       this.livekitRoom = null;
       this.livekitConnected = false;
       return false;
@@ -263,6 +262,15 @@ export class VoiceAudioStream extends EventEmitter {
     this.setState({ selfDeaf: deafened });
   }
 
+  private toOwnedInt16(pcmChunk: Buffer): Int16Array {
+    const sampleCount = Math.floor(pcmChunk.byteLength / 2);
+    const samples = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i += 1) {
+      samples[i] = pcmChunk.readInt16LE(i * 2);
+    }
+    return samples;
+  }
+
   /**
    * Push outbound 48kHz 16-bit PCM frames to the channel audio stream and LiveKit track.
    */
@@ -275,17 +283,38 @@ export class VoiceAudioStream extends EventEmitter {
     }
     this.bytesSent += pcmChunk.byteLength;
     this.outgoingQueue.push(pcmChunk);
+    if (this.outgoingQueue.length > 50) {
+      this.outgoingQueue.shift();
+    }
     this.emit('audioOut', pcmChunk);
 
     if (this.livekitAudioSource && this.livekitFactory && !this.selfMute && pcmChunk.byteLength >= 4) {
-      const sampleCount = Math.floor(pcmChunk.byteLength / 2);
-      const view = new Int16Array(
-        pcmChunk.buffer,
-        pcmChunk.byteOffset,
-        sampleCount
-      );
-      const frame = this.livekitFactory(view);
+      const frame = this.livekitFactory(this.toOwnedInt16(pcmChunk));
       void this.livekitAudioSource.captureFrame(frame).catch(() => {});
+    }
+  }
+
+  /**
+   * Push outbound 48kHz 16-bit PCM frame and await LiveKit backpressure for smooth,
+   * jitter-free real-time playback (recommended for music bots).
+   */
+  public async writePCMAsync(pcmChunk: Buffer): Promise<void> {
+    if (!this.connected) {
+      throw new Error('Cannot write PCM to a closed VoiceAudioStream');
+    }
+    if (!this.canSpeak) {
+      throw new Error('Bot lacks voice.speak permission in this voice channel');
+    }
+    this.bytesSent += pcmChunk.byteLength;
+    this.outgoingQueue.push(pcmChunk);
+    if (this.outgoingQueue.length > 50) {
+      this.outgoingQueue.shift();
+    }
+    this.emit('audioOut', pcmChunk);
+
+    if (this.livekitAudioSource && this.livekitFactory && !this.selfMute && pcmChunk.byteLength >= 4) {
+      const frame = this.livekitFactory(this.toOwnedInt16(pcmChunk));
+      await this.livekitAudioSource.captureFrame(frame);
     }
   }
 
@@ -476,9 +505,8 @@ export class VoiceAudioStream extends EventEmitter {
       this.livekitRoom = null;
       this.livekitConnected = false;
       activeLiveKitConnections = Math.max(0, activeLiveKitConnections - 1);
-      if (activeLiveKitConnections === 0 && this.livekitDisposeFn) {
-        await this.livekitDisposeFn().catch(() => {});
-      }
+      // Do not call global LiveKit dispose() on leave: it tears down the Rust FFI
+      // runtime for the entire process and breaks subsequent voice channel joins.
     }
 
     this.agent.sendVoiceLeaveGateway();
