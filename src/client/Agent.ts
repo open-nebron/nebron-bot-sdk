@@ -3,6 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { GatewayOpcode, resolveScopesBitmask, Scopes, type ScopeResolvable } from '../intents.js';
+import {
+  ActivityBuilder,
+  type ActivityActionEvent,
+  type ActivityDefinition,
+  type ActivityLaunchEvent,
+  type ActivityLeaveEvent,
+  type ActivityRecord,
+  type ActivityScoreEvent,
+} from '../builders/ActivityBuilder.js';
 import { RestClient } from '../rest/RestClient.js';
 import { ShardManager } from './ShardManager.js';
 import {
@@ -532,6 +541,82 @@ export class Agent extends EventEmitter {
   /** @deprecated Use `agent.triggers` instead */
   public readonly commands = this.triggers;
 
+  /**
+   * Manage runnable HTML / ZIP / external self-hosted Games & Activities for this bot.
+   */
+  public readonly activities = {
+    list: async () => {
+      const res = await this.rest.request<{ activities: ActivityRecord[] }>(
+        'GET',
+        '/gateway/activities'
+      );
+      return res.activities ?? [];
+    },
+    register: async (activity: ActivityBuilder | ActivityDefinition) => {
+      const payload =
+        activity instanceof ActivityBuilder ? activity.toJSON() : activity;
+      const res = await this.rest.request<{ activity: ActivityRecord }>(
+        'PUT',
+        '/gateway/activities',
+        payload
+      );
+      return res.activity;
+    },
+    delete: async (slug: string) => {
+      return this.rest.request<{ deleted: boolean; slug: string }>(
+        'DELETE',
+        `/gateway/activities/${encodeURIComponent(slug)}`
+      );
+    },
+    setState: async (instanceId: string, state: unknown) => {
+      return this.rest.request<{ ok: boolean; instanceId: string }>(
+        'POST',
+        `/gateway/activities/instances/${encodeURIComponent(instanceId)}/state`,
+        { state }
+      );
+    },
+    postResult: async (
+      instanceId: string,
+      result: {
+        content?: string;
+        cards?: Array<Record<string, unknown>>;
+        title?: string;
+        description?: string;
+        color?: string;
+      }
+    ) => {
+      return this.rest.request<{ ok: boolean; message: Record<string, unknown> }>(
+        'POST',
+        `/gateway/activities/instances/${encodeURIComponent(instanceId)}/result`,
+        result
+      );
+    },
+  };
+
+  public onActivityLaunch(
+    listener: (event: ActivityLaunchEvent) => void | Promise<void>
+  ): this {
+    return this.on('activityLaunch', listener);
+  }
+
+  public onActivityAction(
+    listener: (event: ActivityActionEvent) => void | Promise<void>
+  ): this {
+    return this.on('activityAction', listener);
+  }
+
+  public onActivityScore(
+    listener: (event: ActivityScoreEvent) => void | Promise<void>
+  ): this {
+    return this.on('activityScore', listener);
+  }
+
+  public onActivityLeave(
+    listener: (event: ActivityLeaveEvent) => void | Promise<void>
+  ): this {
+    return this.on('activityLeave', listener);
+  }
+
   constructor(options: AgentOptions = {}) {
     super();
     this.scopesBitmask = resolveScopesBitmask(options.scopes ?? options.intents ?? 0);
@@ -1059,6 +1144,22 @@ export class Agent extends EventEmitter {
       case 'AUTOCOMPLETE_REQUEST': {
         const ac = new AutocompleteInteraction(this, data as RawAutocompleteRequest);
         this.emit('autocomplete', ac);
+        break;
+      }
+      case 'ACTIVITY_LAUNCH': {
+        this.emit('activityLaunch', data as ActivityLaunchEvent);
+        break;
+      }
+      case 'ACTIVITY_ACTION': {
+        this.emit('activityAction', data as ActivityActionEvent);
+        break;
+      }
+      case 'ACTIVITY_SCORE': {
+        this.emit('activityScore', data as ActivityScoreEvent);
+        break;
+      }
+      case 'ACTIVITY_LEAVE': {
+        this.emit('activityLeave', data as ActivityLeaveEvent);
         break;
       }
       default:
